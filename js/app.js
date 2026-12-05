@@ -1,6 +1,6 @@
 import {
   allowsPersonalMode, checkOpenAIConnection, generateReply, generateScene,
-  getOpenAIApiKey, saveOpenAIApiKey, summarizeDialogue
+  getOpenAIApiKey, isLocalPage, saveOpenAIApiKey, summarizeDialogue
 } from "./analysis.js";
 import { getDemoScene, getDemoSummary, topics, TURN_LIMIT } from "./questions.js";
 import { currentRoute, navigate, setRenderer, startRouter } from "./router.js";
@@ -35,11 +35,11 @@ function button(text, onClick, className = "ghost-button", options = {}) {
 }
 
 function renderHome() {
-  const local = allowsPersonalMode();
-  const startButton = button("开始练习", () => {
-    mode = local && getOpenAIApiKey() ? "personal" : "demo";
+  const supportsAI = allowsPersonalMode();
+  const startButton = button("进入 AI 练习", () => {
+    mode = "personal";
     navigate("/topics");
-  }, "primary-button");
+  }, "primary-button", { disabled: !getOpenAIApiKey() });
   const demoButton = button("体验 Demo", () => {
     mode = "demo";
     navigate("/topics");
@@ -51,14 +51,14 @@ function renderHome() {
       el("h1", { text: "日语沟通训练器" }),
       el("p", { text: "选一个生活场景，开口聊十轮。" })
     ]),
-    startButton,
-    demoButton,
     card([
-      el("h2", { className: "section-title", text: "API Key 设置" }),
-      local ? createApiKeyControls(startButton, demoButton) : el("p", {
+      el("h2", { className: "section-title", text: "AI 运行模式" }),
+      demoButton,
+      supportsAI ? createApiKeyControls(startButton, demoButton) : el("p", {
         className: "prompt-copy",
-        text: "当前页面使用 Demo。个人本地运行时可在这里配置 OpenAI API Key。"
-      })
+        text: "当前地址可以体验 Demo。请通过 HTTPS 或本机地址打开首页来使用 AI 练习。"
+      }),
+      supportsAI && startButton
     ], "stack"),
     button("历史记录", () => navigate("/history"), "text-button")
   ], "home");
@@ -73,13 +73,14 @@ function createApiKeyControls(startButton, demoButton) {
     className: "status-line", role: "status",
     text: getOpenAIApiKey() ? connectionStatus || "已保存，连接待验证" : "未连接"
   });
-  const saveButton = el("button", { className: "ghost-button", type: "submit", text: "验证并保存" });
+  const saveButton = el("button", { className: "primary-button", type: "submit", text: "验证并进入 AI" });
   const clearButton = button("清除", () => {
     saveOpenAIApiKey("");
     connectionStatus = "";
     input.value = "";
     status.textContent = "API Key 已清除";
     clearButton.disabled = true;
+    startButton.disabled = true;
   }, "text-button", { disabled: !getOpenAIApiKey() });
 
   const form = el("form", { className: "stack", onSubmit: async (event) => {
@@ -98,17 +99,25 @@ function createApiKeyControls(startButton, demoButton) {
       connectionStatus = "已连接";
       input.value = "";
       status.textContent = connectionStatus;
+      mode = "personal";
+      navigate("/topics");
     } catch (error) {
       status.textContent = error.message;
     } finally {
-      for (const control of [saveButton, input, startButton, demoButton]) control.disabled = false;
+      for (const control of [saveButton, input, demoButton]) control.disabled = false;
+      startButton.disabled = !getOpenAIApiKey();
       clearButton.disabled = !getOpenAIApiKey();
     }
   } }, [
     status,
     input,
     el("div", { className: "two-actions" }, [saveButton, clearButton]),
-    el("p", { className: "status-line", text: "真实对话需联网。密钥保存在当前浏览器，仅适合个人本地使用。" })
+    el("p", {
+      className: "status-line",
+      text: isLocalPage()
+        ? "请使用自己的 OpenAI API Key。密钥保存在当前浏览器，真实对话需联网。"
+        : "请使用自己的 OpenAI API Key。当前页面直接连接 OpenAI，刷新页面后需重新输入。"
+    })
   ]);
 
   return form;
@@ -198,7 +207,7 @@ function renderPractice() {
   const status = el("p", { className: "status-line", role: "status" });
   const send = el("button", { className: "primary-button send-button", type: "submit", text: "发送" });
   const speech = createSpeechRecognitionControls(input, updateControls);
-  const recorder = createRecorderControls();
+  const recorder = createRecorderControls(updateControls);
   const composer = el("form", { className: "composer stack", onSubmit: sendReply }, [
     input,
     el("div", { className: "two-actions" }, [speech.button, send]),
@@ -210,16 +219,19 @@ function renderPractice() {
     const finished = practice.round === TURN_LIMIT;
     progress.textContent = `已完成 ${practice.round} / ${TURN_LIMIT} 轮`;
     composer.hidden = finished;
-    input.disabled = !!practice.pending || speech.listening();
-    speech.button.disabled = !!practice.pending;
-    send.disabled = input.disabled;
+    const waiting = !!practice.pending || finished;
+    const recording = recorder.isBusy();
+    input.disabled = waiting || speech.listening();
+    speech.button.disabled = waiting || recording;
+    recorder.setBlocked(waiting || speech.listening());
+    send.disabled = input.disabled || recording;
     summaryButton.hidden = !finished || !!practice.pending;
     status.textContent = practice.pending || practice.error || "";
   }
 
   async function sendReply(event) {
     event.preventDefault();
-    if (practice.pending || speech.listening() || practice.round === TURN_LIMIT) return;
+    if (practice.pending || speech.listening() || recorder.isBusy() || practice.round === TURN_LIMIT) return;
     const text = input.value.trim();
     if (!text) {
       practice.error = "请输入或转写一句日语。";
@@ -348,7 +360,6 @@ function createSpeechRecognitionControls(input, refresh) {
   const status = el("p", { className: "status-line", role: "status" });
   let recognition;
   let prefix;
-  let failed;
 
   const control = button("语音输入", () => {
     if (!Recognition) {
@@ -358,7 +369,14 @@ function createSpeechRecognitionControls(input, refresh) {
     if (recognition) {
       control.disabled = true;
       status.textContent = "正在结束识别…";
-      recognition.stop();
+      try {
+        recognition.stop();
+      } catch {
+        recognition = undefined;
+        control.textContent = "语音输入";
+        status.textContent = "无法停止语音识别，请重试或使用文字输入。";
+        refresh();
+      }
       return;
     }
     const active = new Recognition();
@@ -367,7 +385,6 @@ function createSpeechRecognitionControls(input, refresh) {
     active.interimResults = true;
     recognition = active;
     prefix = input.value;
-    failed = false;
     control.textContent = "停止识别";
     status.textContent = "正在识别日语…";
     refresh();
@@ -378,25 +395,20 @@ function createSpeechRecognitionControls(input, refresh) {
       input.value = [prefix, transcript].filter(Boolean).join(" ");
       input.dispatchEvent(new Event("input"));
     });
-    active.addEventListener("error", () => {
-      if (recognition !== active) return;
-      failed = true;
-      status.textContent = "语音识别中断，请检查麦克风权限或使用文字输入。";
-    });
-    active.addEventListener("end", () => {
+    function finish(message) {
       if (recognition !== active) return;
       recognition = undefined;
       control.textContent = "语音输入";
-      if (!failed) status.textContent = "识别已结束，发送前可以编辑。";
+      status.textContent = message;
       refresh();
-    });
+    }
+
+    active.addEventListener("error", () => finish("语音识别中断，请检查麦克风权限或使用文字输入。"));
+    active.addEventListener("end", () => finish("识别已结束，发送前可以编辑。"));
     try {
       active.start();
     } catch {
-      recognition = undefined;
-      control.textContent = "语音输入";
-      status.textContent = "无法开始语音识别，请使用文字输入。";
-      refresh();
+      finish("无法开始语音识别，请使用文字输入。");
     }
   }, "ghost-button voice-button");
 
@@ -410,85 +422,85 @@ function createSpeechRecognitionControls(input, refresh) {
   };
 }
 
-function createRecorderControls() {
-  let mediaRecorder = null;
-  let stream = null;
-  let chunks = [];
+function createRecorderControls(refresh) {
+  let active;
+  let blocked = false;
   let audioUrl = "";
-  let disposed = false;
 
   const status = el("p", { className: "status-line", text: "可以先说一遍，再回放听听自己的表达。" });
-  const audio = el("audio", { className: "audio-player", controls: true });
-  audio.hidden = true;
+  const audio = el("audio", { className: "audio-player", controls: true, hidden: true });
 
-  const startButton = el("button", { className: "ghost-button", type: "button", text: "开始录音" });
-  const stopButton = el("button", { className: "ghost-button", type: "button", text: "停止录音", disabled: true });
-
-  function setRecordingState(isRecording) {
-    startButton.disabled = isRecording;
-    stopButton.disabled = !isRecording;
-    startButton.textContent = isRecording ? "录音中" : "开始录音";
-  }
-
-  function releaseStream() {
-    if (!stream) return;
-    stream.getTracks().forEach((track) => track.stop());
-    stream = null;
-  }
-
-  startButton.addEventListener("click", async () => {
+  const startButton = button("开始录音", async () => {
+    if (active || blocked) return;
     if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
-      status.textContent = "当前浏览器不支持录音，请换用支持 MediaRecorder 的浏览器。";
+      status.textContent = "当前页面无法访问麦克风，请使用支持录音的浏览器，并通过本机地址或 HTTPS 打开。";
       return;
     }
 
-    startButton.disabled = true;
+    const recording = { chunks: [] };
+    active = recording;
+    audio.pause();
+    status.textContent = "正在打开麦克风…";
+    refresh();
     try {
-      if (audioUrl) URL.revokeObjectURL(audioUrl);
-      audioUrl = "";
-      audio.hidden = true;
-      audio.removeAttribute("src");
-      chunks = [];
-
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (disposed) {
-        releaseStream();
+      recording.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (active !== recording) {
+        releaseStream(recording);
         return;
       }
-      mediaRecorder = new MediaRecorder(stream);
+      const recorder = new MediaRecorder(recording.stream);
+      recording.recorder = recorder;
 
-      mediaRecorder.addEventListener("dataavailable", (event) => {
-        if (event.data.size > 0) chunks.push(event.data);
+      recorder.addEventListener("dataavailable", (event) => {
+        if (active === recording && event.data.size > 0) recording.chunks.push(event.data);
       });
-
-      mediaRecorder.addEventListener("stop", () => {
-        if (disposed) return;
-        const blob = new Blob(chunks, { type: mediaRecorder.mimeType || "audio/webm" });
+      recorder.addEventListener("error", () => finish(recording, "录音中断，可以重新开始录音。"));
+      recorder.addEventListener("stop", () => {
+        if (active !== recording) return;
+        if (!recording.chunks.length) {
+          finish(recording, "没有录到声音，请重新录音。");
+          return;
+        }
+        const blob = new Blob(recording.chunks, { type: recorder.mimeType || recording.chunks[0].type });
+        const previousUrl = audioUrl;
         audioUrl = URL.createObjectURL(blob);
         audio.src = audioUrl;
         audio.hidden = false;
-        status.textContent = "录音完成，可以点击播放回听。";
-        setRecordingState(false);
-        releaseStream();
+        if (previousUrl) URL.revokeObjectURL(previousUrl);
+        finish(recording, "录音完成，可以回听或录下一句。");
       });
 
-      mediaRecorder.start();
+      recorder.start();
       status.textContent = "正在录音，请自然说出你的日语表达。";
-      setRecordingState(true);
+      refresh();
     } catch {
-      status.textContent = "无法开始录音，请确认已经允许麦克风权限。";
-      setRecordingState(false);
-      releaseStream();
+      finish(recording, "无法开始录音，请检查麦克风权限并重试。");
+    }
+  });
+  const stopButton = button("停止录音", () => {
+    const recording = active;
+    if (recording?.recorder?.state !== "recording" || recording.stopping) return;
+    recording.stopping = true;
+    status.textContent = "正在整理录音…";
+    refresh();
+    try {
+      recording.recorder.stop();
+    } catch {
+      finish(recording, "无法完成录音，请重新录音。");
     }
   });
 
-  stopButton.addEventListener("click", () => {
-    if (mediaRecorder?.state === "recording") {
-      stopButton.disabled = true;
-      status.textContent = "正在整理录音...";
-      mediaRecorder.stop();
-    }
-  });
+  function releaseStream(recording) {
+    recording?.stream?.getTracks().forEach((track) => track.stop());
+  }
+
+  function finish(recording, message) {
+    if (active !== recording) return;
+    active = undefined;
+    releaseStream(recording);
+    status.textContent = message;
+    refresh();
+  }
 
   return {
     controls: el("div", { className: "stack" }, [
@@ -496,10 +508,17 @@ function createRecorderControls() {
       el("div", { className: "two-actions" }, [startButton, stopButton]),
       audio
     ]),
+    isBusy: () => !!active,
+    setBlocked(value) {
+      blocked = value;
+      startButton.disabled = blocked || !!active;
+      stopButton.disabled = active?.recorder?.state !== "recording" || !!active.stopping;
+    },
     dispose() {
-      disposed = true;
-      if (mediaRecorder?.state === "recording") mediaRecorder.stop();
-      releaseStream();
+      const recording = active;
+      active = undefined;
+      releaseStream(recording);
+      audio.pause();
       if (audioUrl) URL.revokeObjectURL(audioUrl);
     }
   };

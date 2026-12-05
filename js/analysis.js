@@ -1,6 +1,7 @@
 const OPENAI_API_KEY_STORAGE_KEY = "studyjap.openaiApiKey.v1";
 const OPENAI_MODEL = "gpt-5.2";
 const API_BASE = "https://api.openai.com/v1";
+let pageApiKey = "";
 
 const string = { type: "string" };
 
@@ -28,23 +29,32 @@ const summarySchema = objectSchema({
   explanation: string
 });
 
-export function allowsPersonalMode() {
+export function isLocalPage() {
   return ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
 }
 
+export function allowsPersonalMode() {
+  return isLocalPage() || window.location.protocol === "https:";
+}
+
 export function getOpenAIApiKey() {
-  return allowsPersonalMode() ? localStorage.getItem(OPENAI_API_KEY_STORAGE_KEY) || "" : "";
+  if (isLocalPage()) return localStorage.getItem(OPENAI_API_KEY_STORAGE_KEY) || "";
+  return allowsPersonalMode() ? pageApiKey : "";
 }
 
 export function saveOpenAIApiKey(apiKey) {
   if (!allowsPersonalMode()) return;
   const normalizedKey = apiKey.trim();
+  if (!isLocalPage()) {
+    pageApiKey = normalizedKey;
+    return;
+  }
   if (normalizedKey) localStorage.setItem(OPENAI_API_KEY_STORAGE_KEY, normalizedKey);
   else localStorage.removeItem(OPENAI_API_KEY_STORAGE_KEY);
 }
 
 async function request(path, { apiKey = getOpenAIApiKey(), body } = {}) {
-  if (!allowsPersonalMode() || !apiKey) throw new Error("请在个人本地页面设置 OpenAI API Key。");
+  if (!allowsPersonalMode() || !apiKey) throw new Error("请通过 HTTPS 或本机地址打开首页并设置 OpenAI API Key。");
 
   let response;
   try {
@@ -52,6 +62,7 @@ async function request(path, { apiKey = getOpenAIApiKey(), body } = {}) {
       method: body ? "POST" : "GET",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
       body: body ? JSON.stringify(body) : undefined,
+      redirect: "error",
       signal: AbortSignal.timeout(45000)
     });
   } catch {
