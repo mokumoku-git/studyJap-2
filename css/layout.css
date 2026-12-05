@@ -1,8 +1,8 @@
 .app-shell {
-  width: min(100%, 480px);
+  width: min(100%, 520px);
   min-height: 100vh;
   margin: 0 auto;
-  padding: max(18px, env(safe-area-inset-top)) 18px max(24px, env(safe-area-inset-bottom));
+  padding: max(18px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom));
 }
 
 .screen {
@@ -12,14 +12,15 @@
 }
 
 .topbar {
-  display: flex;
+  display: grid;
+  grid-template-columns: var(--tap) 1fr var(--tap);
   align-items: center;
-  justify-content: space-between;
   min-height: 48px;
 }
 
 .topbar-title {
   margin: 0;
+  text-align: center;
   font-size: 18px;
   font-weight: 750;
 }
@@ -61,6 +62,7 @@
   line-height: 1.25;
 }
 
-.page-spacer {
-  height: 4px;
+
+@media (min-width: 720px) {
+  .app-shell { padding-block: 34px; }
 }

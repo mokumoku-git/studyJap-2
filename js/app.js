@@ -1,274 +1,413 @@
-import { RUN_MODES, analyzeMock, analyzeWithOpenAI, getOpenAIApiKey, getRunMode, saveOpenAIApiKey, saveRunMode } from "./analysis.js";
-import { getDailyQuestion, getQuestion } from "./questions.js";
+import {
+  allowsPersonalMode, checkOpenAIConnection, generateReply, generateScene,
+  getOpenAIApiKey, saveOpenAIApiKey, summarizeDialogue
+} from "./analysis.js";
+import { getDemoScene, getDemoSummary, topics, TURN_LIMIT } from "./questions.js";
 import { currentRoute, navigate, setRenderer, startRouter } from "./router.js";
 import { getRecord, getRecords, saveRecord } from "./storage.js";
-import { card, chips, el, metaGrid, patternList, resultBlock, topbar } from "./ui.js";
+import { card, chips, el, patternList, resultBlock, topbar } from "./ui.js";
 
 const app = document.querySelector("#app");
-let activeQuestion = getDailyQuestion();
+let mode = "demo";
+let connectionStatus = "";
+let session;
+let nextPractice;
+let leaveScreen = () => {};
 
 function render(route = currentRoute()) {
+  leaveScreen();
+  leaveScreen = () => {};
   app.replaceChildren();
 
-  if (route.startsWith("/practice")) renderPractice();
-  else if (route.startsWith("/result/")) renderResult(route.split("/")[2]);
-  else if (route.startsWith("/history")) renderHistory();
+  if (route === "/topics") renderTopics();
+  else if (route === "/practice") renderPractice();
+  else if (route.startsWith("/result/")) renderResult(route.slice("/result/".length));
+  else if (route === "/history") renderHistory();
   else renderHome();
 }
 
-function renderHome() {
-  const question = getDailyQuestion();
-  activeQuestion = question;
+function screen(children, className = "") {
+  app.append(el("main", { className: `screen ${className}`.trim() }, children));
+}
 
-  app.append(
-    el("main", { className: "screen" }, [
-      el("section", { className: "hero" }, [
-        el("h1", { text: "今天练一句就够了" }),
-        el("p", { text: "把中文思维下的日语，换成日本人更容易接受的表达。" })
-      ]),
-      card([
-        el("div", { className: "prompt" }, [
-          el("p", { className: "status-line", text: "今日训练" }),
-          el("h2", { className: "prompt-title", text: question.title }),
-          el("p", { className: "prompt-copy", text: question.prompt })
-        ])
-      ]),
-      metaGrid([
-        { label: "场景", value: question.scenario },
-        { label: "身份", value: question.role },
-        { label: "情绪", value: question.emotion },
-        { label: "目的", value: question.purpose }
-      ]),
-      card([
-        el("h2", { className: "section-title", text: "关键词" }),
-        chips(question.keywords)
-      ], "stack"),
-      card([
-        el("h2", { className: "section-title", text: "句型提示" }),
-        patternList(question.patterns)
-      ], "stack"),
-      el("button", { className: "primary-button", type: "button", text: "开始练习", onClick: () => navigate("/practice") }),
-      el("button", { className: "ghost-button", type: "button", text: "查看历史", onClick: () => navigate("/history") })
-    ])
-  );
+function button(text, onClick, className = "ghost-button", options = {}) {
+  return el("button", { type: "button", text, onClick, className, ...options });
+}
+
+function renderHome() {
+  const local = allowsPersonalMode();
+  const startButton = button("开始练习", () => {
+    mode = local && getOpenAIApiKey() ? "personal" : "demo";
+    navigate("/topics");
+  }, "primary-button");
+  const demoButton = button("体验 Demo", () => {
+    mode = "demo";
+    navigate("/topics");
+  }, "ghost-button");
+
+  screen([
+    el("section", { className: "hero" }, [
+      el("img", { src: "assets/icons/icon.svg", alt: "", width: "56", height: "56" }),
+      el("h1", { text: "日语沟通训练器" }),
+      el("p", { text: "选一个生活场景，开口聊十轮。" })
+    ]),
+    startButton,
+    demoButton,
+    card([
+      el("h2", { className: "section-title", text: "API Key 设置" }),
+      local ? createApiKeyControls(startButton, demoButton) : el("p", {
+        className: "prompt-copy",
+        text: "当前页面使用 Demo。个人本地运行时可在这里配置 OpenAI API Key。"
+      })
+    ], "stack"),
+    button("历史记录", () => navigate("/history"), "text-button")
+  ], "home");
+}
+
+function createApiKeyControls(startButton, demoButton) {
+  const input = el("input", {
+    className: "api-key-input", type: "password", placeholder: "输入或更换 OpenAI API Key",
+    autocomplete: "off", "aria-label": "OpenAI API Key", required: true
+  });
+  const status = el("p", {
+    className: "status-line", role: "status",
+    text: getOpenAIApiKey() ? connectionStatus || "已保存，连接待验证" : "未连接"
+  });
+  const saveButton = el("button", { className: "ghost-button", type: "submit", text: "验证并保存" });
+  const clearButton = button("清除", () => {
+    saveOpenAIApiKey("");
+    connectionStatus = "";
+    input.value = "";
+    status.textContent = "API Key 已清除";
+    clearButton.disabled = true;
+  }, "text-button", { disabled: !getOpenAIApiKey() });
+
+  const form = el("form", { className: "stack", onSubmit: async (event) => {
+    event.preventDefault();
+    const key = input.value.trim();
+    if (!key) {
+      status.textContent = "请输入 API Key。";
+      return;
+    }
+    for (const control of [saveButton, clearButton, input, startButton, demoButton]) control.disabled = true;
+    status.textContent = "正在验证连接…";
+    try {
+      await checkOpenAIConnection(key);
+      if (!form.isConnected) return;
+      saveOpenAIApiKey(key);
+      connectionStatus = "已连接";
+      input.value = "";
+      status.textContent = connectionStatus;
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      for (const control of [saveButton, input, startButton, demoButton]) control.disabled = false;
+      clearButton.disabled = !getOpenAIApiKey();
+    }
+  } }, [
+    status,
+    input,
+    el("div", { className: "two-actions" }, [saveButton, clearButton]),
+    el("p", { className: "status-line", text: "真实对话需联网。密钥保存在当前浏览器，仅适合个人本地使用。" })
+  ]);
+
+  return form;
+}
+
+function renderTopics() {
+  const status = el("p", { className: "status-line", role: "status" });
+  const list = el("div", { className: "topic-list" });
+  const canResume = session?.mode === mode && !session.record;
+  const resume = canResume ? button(`继续练习 · ${session.scene.title}`, () => navigate("/practice")) : null;
+  const choices = topics.map((topic) => button("", async () => {
+    if (mode === "personal" && !getOpenAIApiKey()) {
+      status.textContent = "请返回首页设置 API Key，或体验 Demo。";
+      return;
+    }
+    const practiceMode = mode;
+    for (const control of choices) control.disabled = true;
+    if (resume) resume.disabled = true;
+    status.textContent = "正在准备场景…";
+    try {
+      const scene = practiceMode === "personal" ? await generateScene(topic) : getDemoScene(topic);
+      if (!list.isConnected || currentRoute() !== "/topics") return;
+      beginPractice(topic, scene, practiceMode);
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      for (const control of choices) control.disabled = false;
+      if (resume) resume.disabled = false;
+    }
+  }, "topic-button"));
+  choices.forEach((choice, index) => {
+    choice.append(
+      el("strong", { text: topics[index].title }),
+      el("span", { text: topics[index].description })
+    );
+    list.append(choice);
+  });
+
+  screen([
+    topbar("选择主话题", () => navigate("/")),
+    el("p", { className: "status-line", text: mode === "demo" ? "Demo · 本地预设对话" : "个人练习 · OpenAI 在线对话" }),
+    resume,
+    list,
+    status,
+    button("历史记录", () => navigate("/history"), "text-button")
+  ]);
+}
+
+function beginPractice(topic, scene, practiceMode) {
+  session = {
+    id: crypto.randomUUID(),
+    topic, scene, mode: practiceMode,
+    messages: [{ role: "assistant", text: scene.opening }],
+    draft: "", round: 0
+  };
+  navigate("/practice");
+}
+
+function dialogueLine(message, scene) {
+  const isUser = message.role === "user";
+  return el("li", { className: `dialogue-line ${isUser ? "from-user" : ""}`.trim() }, [
+    el("span", { className: "speaker", text: isUser ? `你 · ${scene.userRole}` : scene.aiRole }),
+    el("p", { className: "bubble", text: message.text, lang: "ja" })
+  ]);
+}
+
+function dialogueList(messages, scene, live = false) {
+  return el("ol", { className: "dialogue", role: live ? "log" : null, tabindex: "0", "aria-label": "日语对话" },
+    messages.map((message) => dialogueLine(message, scene)));
 }
 
 function renderPractice() {
-  const question = activeQuestion;
+  const practice = session;
+  if (!practice || practice.record) {
+    navigate(practice?.record ? `/result/${practice.id}` : "/topics");
+    return;
+  }
+  const { scene, topic } = practice;
+  const log = dialogueList(practice.messages, scene, true);
+  const progress = el("p", { className: "status-line", role: "status" });
   const input = el("textarea", {
-    className: "text-input",
-    rows: "6",
-    placeholder: question.sampleInput,
-    "aria-label": "输入你的日语表达"
+    className: "text-input", rows: "2", placeholder: "输入日语…", lang: "ja",
+    "aria-label": "你的日语回复", onInput: () => { practice.draft = input.value; }
   });
+  input.value = practice.draft;
+
+  const status = el("p", { className: "status-line", role: "status" });
+  const send = el("button", { className: "primary-button send-button", type: "submit", text: "发送" });
+  const speech = createSpeechRecognitionControls(input, updateControls);
   const recorder = createRecorderControls();
-  const speechRecognition = createSpeechRecognitionControls(input);
-  const modeControls = createModeControls();
-  const analyzeButton = el("button", {
-    className: "primary-button",
-    type: "button",
-    text: "分析表达"
-  });
-  analyzeButton.addEventListener("click", () => createResult(question, input.value, analyzeButton));
-
-  app.append(
-    el("main", { className: "screen" }, [
-      topbar("练习", () => navigate("/")),
-      card([
-        el("div", { className: "prompt" }, [
-          el("p", { className: "status-line", text: `${question.scenario} / ${question.role}` }),
-          el("h2", { className: "prompt-title", text: question.title }),
-          el("p", { className: "prompt-copy", text: question.prompt })
-        ])
-      ]),
-      card([
-        el("h2", { className: "section-title", text: "关键词" }),
-        chips(question.keywords)
-      ], "stack"),
-      card([
-        el("h2", { className: "section-title", text: "可参考句型" }),
-        patternList(question.patterns)
-      ], "stack"),
-      card([
-        el("h2", { className: "section-title", text: "你的日语" }),
-        input
-      ], "stack"),
-      card([
-        el("h2", { className: "section-title", text: "语音转写" }),
-        speechRecognition
-      ], "stack"),
-      card([
-        el("h2", { className: "section-title", text: "录音练习" }),
-        recorder
-      ], "stack"),
-      card([
-        el("h2", { className: "section-title", text: "AI运行模式" }),
-        modeControls
-      ], "stack"),
-      analyzeButton
-    ])
-  );
-}
-
-function createModeControls() {
-  const currentMode = getRunMode();
-  const status = el("p", {
-    className: "recording-status",
-    text: currentMode === RUN_MODES.DEMO
-      ? "Demo Mode：GitHub Pages 默认安全模式，使用 Mock AI，不需要 API Key。"
-      : "Local Personal Mode：只适合个人本地使用，不适合公开部署。"
-  });
-  const demoButton = el("button", { className: "record-button", type: "button", text: "Demo Mode" });
-  const localButton = el("button", { className: "record-button", type: "button", text: "Local Personal" });
-  const apiKeyControls = createApiKeyControls();
-  const apiKeyPanel = el("div", { className: "mode-panel" }, [apiKeyControls]);
-
-  function refreshMode() {
-    const mode = getRunMode();
-    const isLocal = mode === RUN_MODES.LOCAL_PERSONAL;
-    status.textContent = isLocal
-      ? "Local Personal Mode：只适合个人本地使用，不适合公开部署。API Key 仅保存在当前浏览器 LocalStorage。"
-      : "Demo Mode：GitHub Pages 默认安全模式，使用 Mock AI，不需要 API Key。";
-    demoButton.classList.toggle("active", !isLocal);
-    localButton.classList.toggle("active", isLocal);
-    apiKeyPanel.hidden = !isLocal;
-  }
-
-  demoButton.addEventListener("click", () => {
-    saveRunMode(RUN_MODES.DEMO);
-    refreshMode();
-  });
-
-  localButton.addEventListener("click", () => {
-    saveRunMode(RUN_MODES.LOCAL_PERSONAL);
-    refreshMode();
-  });
-
-  refreshMode();
-
-  return el("div", { className: "recorder" }, [
-    status,
-    el("div", { className: "recorder-actions" }, [demoButton, localButton]),
-    apiKeyPanel
-  ]);
-}
-
-function createApiKeyControls() {
-  const input = el("input", {
-    className: "api-key-input",
-    type: "password",
-    placeholder: "输入 OpenAI API Key",
-    value: getOpenAIApiKey(),
-    autocomplete: "off",
-    "aria-label": "OpenAI API Key"
-  });
-  const status = el("p", { className: "recording-status", text: getOpenAIApiKey() ? "API Key 已保存在本机浏览器。" : "API Key 只保存在本机浏览器，不会写入项目文件。" });
-  const saveButton = el("button", { className: "record-button", type: "button", text: "保存Key" });
-  const clearButton = el("button", { className: "record-button stop", type: "button", text: "清除Key" });
-
-  saveButton.addEventListener("click", () => {
-    saveOpenAIApiKey(input.value);
-    status.textContent = getOpenAIApiKey() ? "API Key 已保存在本机浏览器。" : "请先输入 API Key。";
-  });
-
-  clearButton.addEventListener("click", () => {
-    input.value = "";
-    saveOpenAIApiKey("");
-    status.textContent = "API Key 已清除。";
-  });
-
-  return el("div", { className: "recorder" }, [
-    status,
+  const composer = el("form", { className: "composer stack", onSubmit: sendReply }, [
     input,
-    el("div", { className: "recorder-actions" }, [saveButton, clearButton])
+    el("div", { className: "two-actions" }, [speech.button, send]),
+    speech.status
   ]);
-}
+  const summaryButton = button("重试生成总结", () => finishPractice(practice, updateControls), "primary-button");
 
-function createSpeechRecognitionControls(input) {
-  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-  let recognition = null;
-  let finalText = "";
-
-  const status = el("p", { className: "recording-status", text: "点击开始识别，用日语说出你的回答。" });
-  const transcript = el("div", { className: "transcript-box", text: "识别结果会实时显示在这里。" });
-  const startButton = el("button", { className: "record-button", type: "button", text: "开始识别" });
-  const stopButton = el("button", { className: "record-button stop", type: "button", text: "停止识别", disabled: true });
-
-  function updateText(interimText = "") {
-    const text = `${finalText}${interimText}`;
-    transcript.textContent = text || "识别结果会实时显示在这里。";
-    input.value = text;
+  function updateControls() {
+    const finished = practice.round === TURN_LIMIT;
+    progress.textContent = `已完成 ${practice.round} / ${TURN_LIMIT} 轮`;
+    composer.hidden = finished;
+    input.disabled = !!practice.pending || speech.listening();
+    speech.button.disabled = !!practice.pending;
+    send.disabled = input.disabled;
+    summaryButton.hidden = !finished || !!practice.pending;
+    status.textContent = practice.pending || practice.error || "";
   }
 
-  function setListeningState(isListening) {
-    startButton.disabled = isListening;
-    stopButton.disabled = !isListening;
-    startButton.textContent = isListening ? "识别中" : "开始识别";
-  }
-
-  startButton.addEventListener("click", () => {
-    if (!Recognition) {
-      status.textContent = "当前浏览器不支持 SpeechRecognition，请换用支持语音识别的浏览器。";
+  async function sendReply(event) {
+    event.preventDefault();
+    if (practice.pending || speech.listening() || practice.round === TURN_LIMIT) return;
+    const text = input.value.trim();
+    if (!text) {
+      practice.error = "请输入或转写一句日语。";
+      updateControls();
+      input.focus();
       return;
     }
 
-    finalText = input.value.trim();
-    if (finalText) finalText += " ";
-    updateText();
-
-    recognition = new Recognition();
-    recognition.lang = "ja-JP";
-    recognition.continuous = true;
-    recognition.interimResults = true;
-
-    recognition.addEventListener("start", () => {
-      status.textContent = "正在识别日语，请自然说话。";
-      setListeningState(true);
-    });
-
-    recognition.addEventListener("result", (event) => {
-      let interimText = "";
-
-      for (let i = event.resultIndex; i < event.results.length; i += 1) {
-        const text = event.results[i][0].transcript;
-        if (event.results[i].isFinal) finalText += text;
-        else interimText += text;
-      }
-
-      updateText(interimText);
-    });
-
-    recognition.addEventListener("error", () => {
-      status.textContent = "识别中断，请确认麦克风权限或稍后重试。";
-      setListeningState(false);
-    });
-
-    recognition.addEventListener("end", () => {
-      status.textContent = finalText.trim() ? "识别已停止，可以编辑转写结果。" : "识别已停止，还没有识别到内容。";
-      setListeningState(false);
-      updateText();
-    });
-
+    practice.pending = "对方正在回复…";
+    practice.error = "";
+    updateControls();
+    const userMessage = { role: "user", text };
     try {
-      recognition.start();
-    } catch {
-      status.textContent = "识别已经在进行中，请先停止后再开始。";
-      setListeningState(true);
+      const reply = practice.mode === "personal"
+        ? await generateReply(scene, [...practice.messages, userMessage], practice.round + 1, TURN_LIMIT)
+        : topic.replies[practice.round];
+      const aiMessage = { role: "assistant", text: reply };
+      practice.messages.push(userMessage, aiMessage);
+      practice.round += 1;
+      practice.draft = "";
+      input.value = "";
+      log.append(dialogueLine(userMessage, scene), dialogueLine(aiMessage, scene));
+      log.scrollTop = log.scrollHeight;
+    } catch (error) {
+      practice.error = error.message;
     }
-  });
+    practice.pending = "";
+    if (practice.round === TURN_LIMIT) await finishPractice(practice, updateControls);
+    updateControls();
+    if (log.isConnected && practice.round < TURN_LIMIT && document.activeElement === document.body) input.focus();
+  }
 
-  stopButton.addEventListener("click", () => {
-    if (recognition) {
-      status.textContent = "正在停止识别...";
-      recognition.stop();
-    }
-  });
+  practice.refresh = () => {
+    const renderedCount = log.children.length;
+    log.append(...practice.messages.slice(renderedCount).map((message) => dialogueLine(message, scene)));
+    input.value = practice.draft;
+    log.scrollTop = log.scrollHeight;
+    updateControls();
+  };
+  leaveScreen = () => {
+    speech.dispose();
+    recorder.dispose();
+    practice.refresh = undefined;
+  };
 
-  return el("div", { className: "recorder" }, [
+  screen([
+    topbar("日语对话", () => navigate("/topics")),
+    card([
+      progress,
+      el("h2", { className: "prompt-title", text: scene.title }),
+      el("p", { className: "prompt-copy", text: `${scene.userRole} → ${scene.aiRole} · ${scene.goal}` })
+    ], "prompt"),
+    el("details", { className: "disclosure" }, [
+      el("summary", { text: "关键词与句型提示" }),
+      el("div", { className: "stack", lang: "ja" }, [chips(scene.keywords), patternList(scene.patterns)])
+    ]),
+    log,
+    composer,
+    el("details", { className: "disclosure" }, [
+      el("summary", { text: "录音与回放" }),
+      recorder.controls
+    ]),
     status,
-    el("div", { className: "recorder-actions" }, [startButton, stopButton]),
-    transcript
-  ]);
+    summaryButton
+  ], "practice");
+  updateControls();
+  log.scrollTop = log.scrollHeight;
+}
+
+async function finishPractice(practice, refresh) {
+  if (practice.pending || practice.record) return;
+  practice.pending = "正在整理练习总结…";
+  practice.error = "";
+  refresh();
+  try {
+    practice.summary ??= practice.mode === "personal"
+      ? await summarizeDialogue(practice.scene, practice.messages)
+      : getDemoSummary(practice.scene);
+    const record = {
+      id: practice.id, createdAt: new Date().toISOString(),
+      topic: practice.topic.title, scene: practice.scene, messages: practice.messages, summary: practice.summary
+    };
+    try {
+      saveRecord(record);
+    } catch {
+      throw new Error("无法保存历史记录。请检查浏览器存储空间后重试。");
+    }
+    practice.record = record;
+    if (practice === session) {
+      nextPractice = { recordId: record.id, mode: practice.mode, topic: practice.topic, previousTitle: practice.scene.title };
+      if (currentRoute() === "/practice") navigate(`/result/${record.id}`);
+      prepareNext(nextPractice);
+    }
+  } catch (error) {
+    practice.error = error.message;
+  } finally {
+    practice.pending = "";
+    practice.refresh?.();
+  }
+}
+
+async function prepareNext(next) {
+  if (next.pending || next.scene) return;
+  next.pending = true;
+  next.error = "";
+  const route = `/result/${next.recordId}`;
+  if (currentRoute() === route) render(route);
+  try {
+    next.scene = next.mode === "personal"
+      ? await generateScene(next.topic, next.previousTitle)
+      : getDemoScene(next.topic, next.previousTitle);
+    if (next.scene.title === next.previousTitle) {
+      next.scene = null;
+      throw new Error("下一场景与本次相同，请重新生成。");
+    }
+  } catch (error) {
+    next.error = error.message;
+  } finally {
+    next.pending = false;
+    if (currentRoute() === route) render(route);
+  }
+}
+
+function createSpeechRecognitionControls(input, refresh) {
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const status = el("p", { className: "status-line", role: "status" });
+  let recognition;
+  let prefix;
+  let failed;
+
+  const control = button("语音输入", () => {
+    if (!Recognition) {
+      status.textContent = "当前浏览器不支持语音识别，请使用文字输入。";
+      return;
+    }
+    if (recognition) {
+      control.disabled = true;
+      status.textContent = "正在结束识别…";
+      recognition.stop();
+      return;
+    }
+    const active = new Recognition();
+    active.lang = "ja-JP";
+    active.continuous = true;
+    active.interimResults = true;
+    recognition = active;
+    prefix = input.value;
+    failed = false;
+    control.textContent = "停止识别";
+    status.textContent = "正在识别日语…";
+    refresh();
+
+    active.addEventListener("result", (event) => {
+      if (recognition !== active) return;
+      const transcript = Array.from(event.results, (result) => result[0].transcript).join("");
+      input.value = [prefix, transcript].filter(Boolean).join(" ");
+      input.dispatchEvent(new Event("input"));
+    });
+    active.addEventListener("error", () => {
+      if (recognition !== active) return;
+      failed = true;
+      status.textContent = "语音识别中断，请检查麦克风权限或使用文字输入。";
+    });
+    active.addEventListener("end", () => {
+      if (recognition !== active) return;
+      recognition = undefined;
+      control.textContent = "语音输入";
+      if (!failed) status.textContent = "识别已结束，发送前可以编辑。";
+      refresh();
+    });
+    try {
+      active.start();
+    } catch {
+      recognition = undefined;
+      control.textContent = "语音输入";
+      status.textContent = "无法开始语音识别，请使用文字输入。";
+      refresh();
+    }
+  }, "ghost-button voice-button");
+
+  return {
+    button: control, status, listening: () => !!recognition,
+    dispose() {
+      const active = recognition;
+      recognition = undefined;
+      active?.abort();
+    }
+  };
 }
 
 function createRecorderControls() {
@@ -276,13 +415,14 @@ function createRecorderControls() {
   let stream = null;
   let chunks = [];
   let audioUrl = "";
+  let disposed = false;
 
-  const status = el("p", { className: "recording-status", text: "可以先说一遍，再回放听听自己的表达。" });
+  const status = el("p", { className: "status-line", text: "可以先说一遍，再回放听听自己的表达。" });
   const audio = el("audio", { className: "audio-player", controls: true });
   audio.hidden = true;
 
-  const startButton = el("button", { className: "record-button", type: "button", text: "开始录音" });
-  const stopButton = el("button", { className: "record-button stop", type: "button", text: "停止录音", disabled: true });
+  const startButton = el("button", { className: "ghost-button", type: "button", text: "开始录音" });
+  const stopButton = el("button", { className: "ghost-button", type: "button", text: "停止录音", disabled: true });
 
   function setRecordingState(isRecording) {
     startButton.disabled = isRecording;
@@ -302,6 +442,7 @@ function createRecorderControls() {
       return;
     }
 
+    startButton.disabled = true;
     try {
       if (audioUrl) URL.revokeObjectURL(audioUrl);
       audioUrl = "";
@@ -310,6 +451,10 @@ function createRecorderControls() {
       chunks = [];
 
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (disposed) {
+        releaseStream();
+        return;
+      }
       mediaRecorder = new MediaRecorder(stream);
 
       mediaRecorder.addEventListener("dataavailable", (event) => {
@@ -317,6 +462,7 @@ function createRecorderControls() {
       });
 
       mediaRecorder.addEventListener("stop", () => {
+        if (disposed) return;
         const blob = new Blob(chunks, { type: mediaRecorder.mimeType || "audio/webm" });
         audioUrl = URL.createObjectURL(blob);
         audio.src = audioUrl;
@@ -338,120 +484,100 @@ function createRecorderControls() {
 
   stopButton.addEventListener("click", () => {
     if (mediaRecorder?.state === "recording") {
+      stopButton.disabled = true;
       status.textContent = "正在整理录音...";
       mediaRecorder.stop();
     }
   });
 
-  return el("div", { className: "recorder" }, [
-    status,
-    el("div", { className: "recorder-actions" }, [startButton, stopButton]),
-    audio
-  ]);
-}
-
-async function createResult(question, userInput, button) {
-  const originalLabel = button.textContent;
-  button.disabled = true;
-  button.textContent = "分析中...";
-
-  try {
-    const analysis = getRunMode() === RUN_MODES.LOCAL_PERSONAL
-      ? await analyzeWithOpenAI(question, userInput)
-      : analyzeMock(question, userInput);
-    const record = {
-      id: `${Date.now()}`,
-      questionId: question.id,
-      createdAt: new Date().toISOString(),
-      questionTitle: question.title,
-      scenario: question.scenario,
-      role: question.role,
-      emotion: question.emotion,
-      purpose: question.purpose,
-      ...analysis
-    };
-
-    saveRecord(record);
-    navigate(`/result/${record.id}`);
-  } catch (error) {
-    alert(error.message || "AI 分析失败，请稍后重试。");
-  } finally {
-    button.disabled = false;
-    button.textContent = originalLabel;
-  }
+  return {
+    controls: el("div", { className: "stack" }, [
+      status,
+      el("div", { className: "two-actions" }, [startButton, stopButton]),
+      audio
+    ]),
+    dispose() {
+      disposed = true;
+      if (mediaRecorder?.state === "recording") mediaRecorder.stop();
+      releaseStream();
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+    }
+  };
 }
 
 function renderResult(id) {
-  const record = getRecord(id) || getRecords()[0];
+  const record = getRecord(id);
   if (!record) {
-    navigate("/");
+    navigate("/history");
     return;
   }
 
-  const question = getQuestion(record.questionId);
-  activeQuestion = question;
+  const next = nextPractice?.recordId === id ? nextPractice : null;
+  const summary = record.summary;
+  const corrections = summary?.corrections.map((entry) => card([
+    el("h2", { className: "result-title", text: "表达纠正" }),
+    el("p", { className: "result-text", lang: "ja", text: entry.original }),
+    el("p", { className: "result-text correction", lang: "ja", text: entry.corrected }),
+    el("p", { className: "prompt-copy", text: entry.explanation })
+  ], "stack"));
 
-  app.append(
-    el("main", { className: "screen" }, [
-      topbar("分析结果", () => navigate("/history")),
-      card([
-        el("div", { className: "prompt" }, [
-          el("p", { className: "status-line", text: `${record.scenario} / ${record.role}` }),
-          el("h2", { className: "prompt-title", text: record.questionTitle })
-        ])
-      ]),
-      resultBlock("原文", record.original, true),
-      resultBlock("修正版", record.corrected),
-      resultBlock("安全牌", record.safe),
-      resultBlock("加分牌", record.better),
-      resultBlock("地道牌", record.native || record.better),
-      resultBlock("日本式思维解析", record.thinking || record.explanation),
-      el("div", { className: "two-actions" }, [
-        el("button", { className: "secondary-button", type: "button", text: "再练一题", onClick: () => navigate("/practice") }),
-        el("button", { className: "ghost-button", type: "button", text: "历史记录", onClick: () => navigate("/history") })
+  screen([
+    topbar("练习总结", () => navigate("/history")),
+    card([
+      el("p", { className: "status-line", text: record.topic || record.scenario }),
+      el("h2", { className: "prompt-title", text: record.scene?.title || record.questionTitle })
+    ], "prompt"),
+    ...(summary ? [
+      resultBlock("回顾", summary.overview),
+      ...corrections,
+      resultBlock("自然表达", summary.natural, true, "ja"),
+      resultBlock("中文说明", summary.explanation),
+      el("details", { className: "disclosure" }, [
+        el("summary", { text: "查看本次对话" }),
+        dialogueList(record.messages, record.scene)
       ])
-    ])
-  );
+    ] : [
+      resultBlock("原文", record.original, true, "ja"),
+      resultBlock("修正版", record.corrected, false, "ja"),
+      resultBlock("中文说明", record.thinking || record.explanation)
+    ]),
+    next && card([
+      el("h2", { className: "section-title", text: "下一题" }),
+      el("p", { className: "status-line", role: "status", text: next.scene?.title || next.error || "正在准备同一话题的新场景…" }),
+      next.scene
+        ? button("开始下一题", () => {
+          mode = next.mode;
+          beginPractice(next.topic, next.scene, next.mode);
+        }, "primary-button")
+        : next.error && button("重试准备下一题", () => prepareNext(next))
+    ], "stack"),
+    button("选择主话题", () => navigate("/topics"))
+  ]);
 }
 
 function renderHistory() {
   const records = getRecords();
-
-  app.append(
-    el("main", { className: "screen" }, [
-      topbar("历史记录", () => navigate("/")),
-      records.length
-        ? el("section", { className: "history-list" }, records.map((record) => historyItem(record)))
-        : card([
-            el("div", { className: "empty" }, [
-              el("p", { text: "还没有练习记录。" }),
-              el("p", { text: "完成一次练习后，会在这里看到结果。" })
-            ])
-          ]),
-      el("button", { className: "primary-button", type: "button", text: "开始今日训练", onClick: () => navigate("/") })
-    ])
-  );
-}
-
-function historyItem(record) {
-  return el("button", { className: "history-item", type: "button", onClick: () => navigate(`/result/${record.id}`) }, [
-    el("span", { className: "history-date", text: formatDate(record.createdAt) }),
-    el("span", { className: "history-title", text: `${record.scenario} / ${record.purpose}` }),
-    el("p", { className: "history-excerpt", text: record.original })
+  screen([
+    topbar("历史记录", () => navigate("/")),
+    records.length
+      ? el("section", { className: "history-list" }, records.map(historyItem))
+      : card([el("p", { className: "empty", text: "完成一次练习后，记录会显示在这里。" })]),
+    button("返回首页", () => navigate("/"))
   ]);
 }
 
-function formatDate(value) {
-  return new Intl.DateTimeFormat("zh-CN", {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit"
-  }).format(new Date(value));
+function historyItem(record) {
+  const title = record.scene?.title || record.questionTitle || record.purpose || "日语练习";
+  const date = new Date(record.createdAt);
+  return el("button", { className: "history-item", type: "button", onClick: () => navigate(`/result/${record.id}`) }, [
+    el("span", { className: "history-date", text: Number.isNaN(date.getTime()) ? "" : date.toLocaleString("zh-CN") }),
+    el("span", { className: "history-title", text: title }),
+    el("span", { className: "history-excerpt", text: record.topic || record.scenario })
+  ]);
 }
 
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("./service-worker.js");
+  navigator.serviceWorker.register("./service-worker.js").catch(console.warn);
 }
 
 setRenderer(render);

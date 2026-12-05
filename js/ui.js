@@ -4,7 +4,6 @@ export function el(tag, options = {}, children = []) {
   Object.entries(options).forEach(([key, value]) => {
     if (key === "className") node.className = value;
     else if (key === "text") node.textContent = value;
-    else if (key === "html") node.innerHTML = value;
     else if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2).toLowerCase(), value);
     else if (value !== false && value !== null && value !== undefined) node.setAttribute(key, value);
   });
@@ -31,15 +30,6 @@ export function topbar(title, backHandler) {
   ]);
 }
 
-export function metaGrid(items) {
-  return el("div", { className: "meta-grid" }, items.map((item) =>
-    el("div", { className: "meta-item" }, [
-      el("span", { className: "meta-label", text: item.label }),
-      el("span", { className: "meta-value", text: item.value })
-    ])
-  ));
-}
-
 export function chips(items) {
   return el("div", { className: "chips" }, items.map((item) => el("span", { className: "chip", text: item })));
 }
@@ -48,9 +38,9 @@ export function patternList(items) {
   return el("ul", { className: "hint-list" }, items.map((item) => el("li", { text: item })));
 }
 
-export function resultBlock(title, text, soft = false) {
+export function resultBlock(title, text, soft = false, lang) {
   return el("section", { className: soft ? "result-block soft-card" : "result-block card" }, [
     el("h2", { className: "result-title", text: title }),
-    el("p", { className: "result-text", text })
+    el("p", { className: "result-text", text, lang })
   ]);
 }
