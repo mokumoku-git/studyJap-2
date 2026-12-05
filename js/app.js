@@ -57,12 +57,7 @@ function renderHome() {
         text: "当前地址可以体验 Demo。请通过 HTTPS 或本机地址打开首页来使用 AI 练习。"
       }),
       supportsAI && startButton
-    ], "stack"),
-    button("任意话题", () => {
-      mode = getOpenAIApiKey() ? "personal" : "demo";
-      beginPractice(null, freeScene, mode);
-    }),
-    button("历史记录", () => navigate("/history"), "text-button")
+    ], "stack")
   ], "home");
 }
 
@@ -133,12 +128,17 @@ function renderTopics() {
   const list = el("div", { className: "topic-list" });
   const canResume = session?.mode === mode && !session.record;
   const resume = canResume ? button(`继续练习 · ${session.scene.title}`, () => navigate("/practice")) : null;
-  const choices = topics.map((topic) => button("", async () => {
+  const topicOptions = [null, ...topics];
+  const choices = topicOptions.map((topic) => button("", async () => {
     if (mode === "personal" && !getOpenAIApiKey()) {
       status.textContent = "请返回首页设置 API Key，或体验 Demo。";
       return;
     }
     const practiceMode = mode;
+    if (!topic) {
+      beginPractice(null, freeScene, practiceMode);
+      return;
+    }
     for (const control of choices) control.disabled = true;
     if (resume) resume.disabled = true;
     status.textContent = "正在准备场景…";
@@ -154,9 +154,10 @@ function renderTopics() {
     }
   }, "topic-button"));
   choices.forEach((choice, index) => {
+    const topic = topicOptions[index];
     choice.append(
-      el("strong", { text: topics[index].title }),
-      el("span", { text: topics[index].description })
+      el("strong", { text: topic?.title || freeScene.title }),
+      el("span", { text: topic?.description || "你先开口，话题由你决定" })
     );
     list.append(choice);
   });
@@ -322,7 +323,7 @@ function renderPractice() {
   };
 
   screen([
-    topbar("日语对话", () => navigate(isFree ? "/" : "/topics")),
+    topbar("日语对话", () => navigate("/topics")),
     card([
       progress,
       el("h2", { className: "prompt-title", text: scene.title }),
@@ -655,7 +656,7 @@ function feedbackSection(title, entries) {
   return card([
     el("h2", { className: "section-title", text: title }),
     ...entries.map((entry) => el("div", { className: "feedback-entry" }, [
-      el("p", { className: "result-text", lang: "ja", text: entry.original }),
+      entry.original && el("p", { className: "result-text", lang: "ja", text: entry.original }),
       entry.revised && entry.revised !== entry.original
         ? el("p", { className: "result-text correction", lang: "ja", text: entry.revised })
         : null,
@@ -770,7 +771,7 @@ async function renderHistory() {
   const status = el("p", { className: "status-line", role: "status", text: "正在读取记录…" });
   const list = el("div", { className: "history-list" });
   const main = screen([
-    topbar("历史记录", () => navigate("/")),
+    topbar("历史记录", () => navigate("/topics")),
     status,
     list,
     button("返回首页", () => navigate("/"))

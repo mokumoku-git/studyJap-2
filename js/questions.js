@@ -108,10 +108,10 @@ export function getDemoReply(topic, round) {
 export function getDemoSummary(scene) {
   const sample = scene.patterns[0] || "そうなんですね。もう少し聞かせてください。";
   return {
-    overview: "以下是 Demo 示例反馈。使用 AI 练习可分析你实际说的内容。",
-    strengths: [{ original: sample, explanation: "表达清楚，并留出了对方回应的空间。" }],
+    overview: "Demo 展示一条参考表达。使用 AI 练习可分析你实际说的内容。",
+    strengths: [],
     chineseInfluence: [],
     corrections: [],
-    naturalExpressions: [{ original: sample, revised: sample, explanation: scene.explanation || "先回应对方，再自然邀请对方继续分享。" }]
+    naturalExpressions: [{ revised: sample, explanation: scene.explanation || "先回应对方，再自然邀请对方继续分享。" }]
   };
 }

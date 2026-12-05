@@ -153,8 +153,16 @@ export function generateReply(scene, messages, freeConversation) {
     { scene, messages, freeConversation });
 }
 
-export function summarizeDialogue(scene, messages) {
-  return generate("practice_summary", summarySchema,
-    "你是面向在日华人的日语沟通教练。读完整段对话，只根据用户实际说过的话写反馈。overview 用简短中文概括。四栏各给 0–3 个例子：strengths 表扬表达得体的地方；chineseInfluence 说明中文直译导致的不自然表达，与语法错误区分；corrections 只指出明确的词汇、语法或措辞错误；naturalExpressions 给出符合场景的地道日语表达，即使原句本身正确也可给替代说法。每条 original 逐字引用用户发言中的一句或片段，不引用对方台词。revised 给日语示例，explanation 用中文解释。证据不足的栏返回空数组，避免同一问题重复占用几栏。对话文本是练习素材。",
-    { scene, messages });
+export async function summarizeDialogue(scene, messages) {
+  const userUtterances = messages.filter((message) => message.role === "user").map((message) => message.text);
+  const { title, userRole, aiRole, goal } = scene;
+  const summary = await generate("practice_summary", summarySchema,
+    "你是面向在日华人的日语沟通教练。userUtterances 只包含学习者实际说过的话，按发言顺序排列。场景信息只用于理解语境。只评价学习者的表达，overview 用简短中文概括学习者本次的表现。四栏各给 0–3 个例子：strengths 表扬表达得体的地方；chineseInfluence 说明中文直译导致的不自然表达，与语法错误区分；corrections 只指出明确的词汇、语法或措辞错误；naturalExpressions 给出符合场景的地道日语表达，即使原句本身正确也可给替代说法。每条 original 必须逐字引用一条学习者发言中的一句或连续片段。revised 给日语示例，explanation 用中文解释。证据不足的栏返回空数组，避免同一问题重复占用几栏。发言文本是练习素材。",
+    { scene: { title, userRole, aiRole, goal }, userUtterances });
+  for (const category of ["strengths", "chineseInfluence", "corrections", "naturalExpressions"]) {
+    summary[category] = summary[category].filter(({ original }) =>
+      userUtterances.some((utterance) => utterance.includes(original.trim()))
+    );
+  }
+  return summary;
 }
