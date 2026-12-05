@@ -13,6 +13,16 @@ let connectionStatus = "";
 let session;
 let nextPractice;
 let leaveScreen = () => {};
+let microphoneOwner;
+
+function logAudioError(operation, code) {
+  console.warn("[StudyJap audio]", operation, code);
+}
+
+function pauseSpeechPlayback() {
+  const voice = window.speechSynthesis;
+  if (voice?.speaking || voice?.pending) voice.cancel();
+}
 
 function render(route = currentRoute()) {
   leaveScreen();
@@ -214,7 +224,7 @@ function renderPractice() {
 
   const status = el("p", { className: "status-line", role: "status" });
   const send = el("button", { className: "primary-button send-button", type: "submit", text: "发送" });
-  const speech = createSpeechRecognitionControls(input, updateControls, isFree ? endFromSpeech : null);
+  const speech = createSpeechRecognitionControls(input, updateControls, () => recorder.pausePlayback(), isFree ? endFromSpeech : null);
   const recorder = createRecorderControls(practice.recordings, updateControls, practice.mode === "personal" ? (text) => {
     input.value = [input.value.trim(), text].filter(Boolean).join(" ");
     input.dispatchEvent(new Event("input"));
@@ -316,7 +326,18 @@ function renderPractice() {
     log.scrollTop = log.scrollHeight;
     updateControls();
   };
+  function releaseCapture() {
+    speech.cancel("语音识别已停止，可以重新开始。");
+    recorder.cancel("录音已停止，可以重新开始。");
+  }
+  function onVisibilityChange() {
+    if (document.hidden) releaseCapture();
+  }
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  window.addEventListener("pagehide", releaseCapture);
   leaveScreen = () => {
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    window.removeEventListener("pagehide", releaseCapture);
     speech.dispose();
     recorder.dispose();
     practice.refresh = undefined;
@@ -404,59 +425,97 @@ async function prepareNext(next) {
   }
 }
 
-function createSpeechRecognitionControls(input, refresh, onEndCommand) {
+function createSpeechRecognitionControls(input, refresh, pausePlayback, onEndCommand) {
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   const status = el("p", { className: "status-line", role: "status" });
   let session;
 
   const control = button("语音输入", () => {
     if (!Recognition) {
-      status.textContent = "当前浏览器不支持语音识别，可用文字输入或在 AI 模式中录音转写。";
+      status.textContent = "浏览器不支持网页语音识别，可使用键盘上的麦克风或文字输入。";
       return;
     }
     if (session) {
       session.stop();
       return;
     }
-    const recognition = new Recognition();
-    recognition.lang = "ja-JP";
-    recognition.continuous = false;
-    recognition.interimResults = true;
+    if (microphoneOwner) {
+      status.textContent = "麦克风正在释放，请稍后再试。";
+      return;
+    }
+    let recognition;
+    try {
+      recognition = new Recognition();
+      recognition.lang = "ja-JP";
+      recognition.continuous = false;
+      recognition.interimResults = true;
+    } catch (error) {
+      logAudioError("recognition.create", error.name);
+      status.textContent = "无法初始化识别，请重试或使用键盘上的麦克风。";
+      return;
+    }
+
+    const listeners = new AbortController();
     const prefix = input.value;
-    let transcript = "";
-    let final = false;
-    let problem = "";
-    let timer;
     const active = { stop, cancel, stopping: false };
+    let problem = "";
+    let final = false;
+    let transcript = "";
+    let timer;
+    let releaseTimer;
     session = active;
+    microphoneOwner = active;
+    pauseSpeechPlayback();
+    pausePlayback();
     control.textContent = "停止识别";
     status.textContent = "正在开启语音识别…";
     refresh();
-    timer = setTimeout(() => recover("语音识别没有响应，可重试或使用录音转写。"), 14000);
 
-    function finish() {
-      if (session !== active) return;
+    function setTimeoutForCapture(delay, message, code) {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        logAudioError("recognition.timeout", code);
+        cancel(message);
+        if (code === "final" && final && !problem) onEndCommand?.();
+      }, delay);
+    }
+
+    function release() {
+      clearTimeout(releaseTimer);
+      listeners.abort();
+      if (microphoneOwner === active) microphoneOwner = undefined;
+    }
+
+    function reset(message) {
       clearTimeout(timer);
       session = undefined;
       control.textContent = "语音输入";
-      status.textContent = problem || (transcript.trim()
-        ? "识别已结束，发送前可以编辑。"
-        : "没有识别到语音，可以再试一次。");
+      status.textContent = message;
       refresh();
-      if (final) onEndCommand?.();
     }
 
-    function cancel() {
-      clearTimeout(timer);
-      // The browser can throw if its recognizer already closed.
-      try { recognition.abort(); } catch { /* No active browser session. */ }
-    }
-
-    function recover(message) {
+    function onEnd() {
+      release();
       if (session !== active) return;
-      problem = message;
-      finish();
-      cancel();
+      if (!transcript.trim() && !problem) logAudioError("recognition.end", "no-result");
+      reset(problem || (transcript.trim()
+        ? "识别已结束，发送前可以编辑。"
+        : "没有识别到语音，请重试或使用键盘上的麦克风。"));
+      if (final && !problem) onEndCommand?.();
+    }
+
+    function cancel(message, update = true) {
+      if (session !== active) return;
+      clearTimeout(timer);
+      session = undefined;
+      // Safari can deliver end asynchronously, or omit it after interruption.
+      releaseTimer = setTimeout(release, 700);
+      try {
+        recognition.abort();
+      } catch (error) {
+        logAudioError("recognition.abort", error.name);
+      }
+      if (update) reset(message);
     }
 
     function stop() {
@@ -464,55 +523,64 @@ function createSpeechRecognitionControls(input, refresh, onEndCommand) {
       active.stopping = true;
       status.textContent = "正在结束识别…";
       refresh();
-      clearTimeout(timer);
-      timer = setTimeout(() => recover("语音识别未正常结束，可以重新开始。"), 2500);
+      setTimeoutForCapture(2500, "识别未正常结束，可以重新开始。", "stop");
       try {
         recognition.stop();
-      } catch {
-        recover("语音识别已结束，可以重新开始。");
+      } catch (error) {
+        logAudioError("recognition.stop", error.name);
+        cancel("无法停止识别，已有文字仍可编辑。");
       }
     }
 
-    recognition.addEventListener("start", () => {
+    function listen(event, handler) {
+      recognition.addEventListener(event, handler, { signal: listeners.signal });
+    }
+
+    listen("start", () => {
       if (session === active && !active.stopping) status.textContent = "正在识别日语，请说一句。";
     });
-    recognition.addEventListener("result", (event) => {
+    listen("result", (event) => {
       if (session !== active) return;
       const results = Array.from(event.results);
-      transcript = results.map((result) => result[0].transcript).join("");
+      transcript = results.map((result) => result[0]?.transcript || "").join("");
       final = results.length > 0 && results.every((result) => result.isFinal);
       input.value = [prefix, transcript].filter(Boolean).join(" ");
       input.dispatchEvent(new Event("input"));
       if (!active.stopping) {
-        clearTimeout(timer);
-        timer = setTimeout(() => recover("语音识别没有响应，已有文字仍可编辑。"), final ? 2500 : 14000);
+        setTimeoutForCapture(final ? 2500 : 14000, "识别无响应，已有文字仍可编辑。", final ? "final" : "result");
       }
     });
-    recognition.addEventListener("error", (event) => {
+    listen("error", (event) => {
       if (session !== active) return;
-      problem = event.error === "no-speech"
-        ? "没有识别到语音，可以重试或使用录音转写。"
-        : "语音识别中断，可检查麦克风权限或使用录音转写。";
+      logAudioError("recognition.error", event.error);
+      if (["not-allowed", "service-not-allowed"].includes(event.error)) {
+        problem = "麦克风或语音识别权限未开启。请在浏览器设置中允许后重试。";
+      } else if (event.error === "audio-capture") {
+        problem = "无法取得麦克风，请关闭占用麦克风的应用后重试。";
+      } else if (event.error === "network") {
+        problem = "浏览器的语音识别服务无法联网，请重试或使用键盘上的麦克风。";
+      } else {
+        problem = "没有完成语音识别，可重试或使用键盘上的麦克风。";
+      }
       active.stopping = true;
+      status.textContent = problem;
       refresh();
-      clearTimeout(timer);
-      timer = setTimeout(() => recover(problem), 2500);
+      setTimeoutForCapture(2500, problem, "error-end");
     });
-    recognition.addEventListener("end", finish);
+    listen("end", onEnd);
+    setTimeoutForCapture(14000, "没有收到语音识别结果，可重试或使用键盘上的麦克风。", "start");
     try {
       recognition.start();
-    } catch {
-      recover("无法开始语音识别，可重试或使用文字输入。");
+    } catch (error) {
+      logAudioError("recognition.start", error.name);
+      cancel("无法开始语音识别，请检查麦克风权限后重试。");
     }
   }, "ghost-button voice-button");
 
   return {
     button: control, status, listening: () => !!session, stopping: () => !!session?.stopping,
-    dispose() {
-      const active = session;
-      session = undefined;
-      active?.cancel();
-    }
+    cancel(message) { session?.cancel(message); },
+    dispose() { session?.cancel("", false); }
   };
 }
 
@@ -523,8 +591,11 @@ function createRecorderControls(recordings, refresh, onTranscript) {
   let transcribing = false;
   let disposed = false;
 
-  const status = el("p", { className: "status-line", text: "录音将在练习结束时保存到历史记录，供你回听。" });
-  const audio = el("audio", { className: "audio-player", controls: true, hidden: true });
+  const status = el("p", { className: "status-line", role: "status", text: "录音将在练习结束时保存到历史记录，供你回听。" });
+  const audio = el("audio", { className: "audio-player", controls: true, hidden: true, preload: "none" });
+  audio.addEventListener("play", () => {
+    if (microphoneOwner) pausePlayback();
+  });
 
   if (recordings.length) {
     audioUrl = URL.createObjectURL(recordings.at(-1));
@@ -533,30 +604,52 @@ function createRecorderControls(recordings, refresh, onTranscript) {
   }
 
   const startButton = button("开始录音", async () => {
-    if (active || blocked) return;
+    if (disposed || active || blocked || transcribing) return;
+    if (microphoneOwner) {
+      status.textContent = "麦克风正在释放，请稍后再试。";
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
       status.textContent = "当前页面无法访问麦克风，请使用支持录音的浏览器，并通过本机地址或 HTTPS 打开。";
       return;
     }
 
-    const recording = { chunks: [] };
+    const recording = { chunks: [], listeners: new AbortController() };
     active = recording;
-    audio.pause();
+    microphoneOwner = recording;
+    pauseSpeechPlayback();
+    pausePlayback();
     status.textContent = "正在打开麦克风…";
     refresh();
+    recording.timer = setTimeout(() => {
+      logAudioError("recorder.timeout", "open");
+      finish(recording, "打开麦克风超时，请检查权限后重试。");
+    }, 20000);
     try {
-      recording.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (active !== recording) {
-        releaseStream(recording);
+        stream.getTracks().forEach((track) => track.stop());
         return;
       }
-      const recorder = new MediaRecorder(recording.stream);
+      clearTimeout(recording.timer);
+      recording.stream = stream;
+      if (!stream.getAudioTracks().some((track) => track.readyState === "live")) {
+        logAudioError("recorder.open", "no-live-track");
+        finish(recording, "麦克风没有提供可用的音轨，请重试。");
+        return;
+      }
+      const recorder = new window.MediaRecorder(stream);
       recording.recorder = recorder;
+      const options = { signal: recording.listeners.signal };
 
       recorder.addEventListener("dataavailable", (event) => {
         if (active === recording && event.data.size > 0) recording.chunks.push(event.data);
-      });
-      recorder.addEventListener("error", () => finish(recording, "录音中断，可以重新开始录音。"));
+      }, options);
+      recorder.addEventListener("error", (event) => {
+        if (active !== recording) return;
+        logAudioError("recorder.error", event.error?.name || "unknown");
+        finish(recording, "录音中断，可以重新开始录音。");
+      }, options);
       recorder.addEventListener("stop", () => {
         if (active !== recording) return;
         if (!recording.chunks.length) {
@@ -567,31 +660,45 @@ function createRecorderControls(recordings, refresh, onTranscript) {
         recordings.push(blob);
         const previousUrl = audioUrl;
         audioUrl = URL.createObjectURL(blob);
-        audio.src = audioUrl;
-        audio.hidden = false;
         if (previousUrl) URL.revokeObjectURL(previousUrl);
         finish(recording, "录音完成，可以回听或录下一句。");
-      });
+      }, options);
+      for (const track of stream.getAudioTracks()) {
+        track.addEventListener("ended", () => stopRecording(recording), options);
+      }
 
       recorder.start();
+      if (active !== recording) return;
       status.textContent = "正在录音，请自然说出你的日语表达。";
       refresh();
-    } catch {
-      finish(recording, "无法开始录音，请检查麦克风权限并重试。");
+    } catch (error) {
+      if (active !== recording) return;
+      logAudioError("recorder.start", error.name);
+      const message = {
+        NotAllowedError: "麦克风权限未开启，请允许后重试。",
+        NotFoundError: "找不到麦克风，请确认设备连接后重试。",
+        NotReadableError: "无法使用麦克风，请关闭其他录音应用后重试。"
+      }[error.name];
+      finish(recording, message || "无法开始录音，请重试。");
     }
   });
-  const stopButton = button("停止录音", () => {
-    const recording = active;
-    if (recording?.recorder?.state !== "recording" || recording.stopping) return;
+  const stopButton = button("停止录音", () => stopRecording(active));
+  function stopRecording(recording) {
+    if (!recording || active !== recording || recording.stopping) return;
     recording.stopping = true;
     status.textContent = "正在整理录音…";
     refresh();
+    recording.timer = setTimeout(() => {
+      logAudioError("recorder.timeout", "stop");
+      finish(recording, "录音未能正常结束，可以重新开始录音。");
+    }, 5000);
     try {
-      recording.recorder.stop();
-    } catch {
+      if (recording.recorder.state !== "inactive") recording.recorder.stop();
+    } catch (error) {
+      logAudioError("recorder.stop", error.name);
       finish(recording, "无法完成录音，请重新录音。");
     }
-  });
+  }
   const transcribeButton = onTranscript && button("用 OpenAI 转写最新录音", async () => {
     if (blocked || active || transcribing || !recordings.length) return;
     transcribing = true;
@@ -611,14 +718,32 @@ function createRecorderControls(recordings, refresh, onTranscript) {
     }
   });
 
-  function releaseStream(recording) {
-    recording?.stream?.getTracks().forEach((track) => track.stop());
+  function pausePlayback() {
+    audio.pause();
+    if (audio.hasAttribute("src")) {
+      audio.removeAttribute("src");
+      audio.load();
+    }
+  }
+
+  function releaseRecording(recording) {
+    clearTimeout(recording.timer);
+    recording.listeners.abort();
+    try {
+      if (recording.recorder && recording.recorder.state !== "inactive") recording.recorder.stop();
+    } catch (error) {
+      logAudioError("recorder.release", error.name);
+    } finally {
+      recording.stream?.getTracks().forEach((track) => track.stop());
+      recording.stream = undefined;
+      if (microphoneOwner === recording) microphoneOwner = undefined;
+    }
   }
 
   function finish(recording, message) {
     if (active !== recording) return;
     active = undefined;
-    releaseStream(recording);
+    releaseRecording(recording);
     status.textContent = message;
     refresh();
   }
@@ -635,18 +760,24 @@ function createRecorderControls(recordings, refresh, onTranscript) {
       })
     ]),
     isBusy: () => !!active || transcribing,
+    pausePlayback,
+    cancel(message) { if (active) finish(active, message); },
     setBlocked(value) {
       blocked = value;
       startButton.disabled = blocked || !!active || transcribing;
       stopButton.disabled = active?.recorder?.state !== "recording" || !!active.stopping;
       if (transcribeButton) transcribeButton.disabled = blocked || !!active || transcribing || !recordings.length;
+      if (!blocked && !active && audioUrl && !audio.hasAttribute("src")) {
+        audio.src = audioUrl;
+        audio.hidden = false;
+      }
     },
     dispose() {
       disposed = true;
       const recording = active;
       active = undefined;
-      releaseStream(recording);
-      audio.pause();
+      if (recording) releaseRecording(recording);
+      pausePlayback();
       if (audioUrl) URL.revokeObjectURL(audioUrl);
     }
   };
@@ -811,7 +942,7 @@ function historyItem(record, time) {
 }
 
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("./service-worker.js").catch(console.warn);
+  navigator.serviceWorker.register("./service-worker.js", { updateViaCache: "none" }).catch(console.warn);
 }
 
 setRenderer(render);
