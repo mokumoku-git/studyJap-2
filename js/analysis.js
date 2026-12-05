@@ -1,7 +1,6 @@
 const OPENAI_API_KEY_STORAGE_KEY = "studyjap.openaiApiKey.v1";
 const OPENAI_MODEL = "gpt-5.2";
 const API_BASE = "https://api.openai.com/v1";
-let pageApiKey = "";
 
 const string = { type: "string" };
 
@@ -19,17 +18,21 @@ const sceneSchema = objectSchema({
   patterns: { type: "array", items: string }
 });
 
+const feedbackItem = objectSchema({ original: string, revised: string, explanation: string });
 const summarySchema = objectSchema({
   overview: string,
-  corrections: {
-    type: "array",
-    items: objectSchema({ original: string, corrected: string, explanation: string })
-  },
-  natural: string,
-  explanation: string
+  strengths: { type: "array", items: objectSchema({ original: string, explanation: string }) },
+  chineseInfluence: { type: "array", items: feedbackItem },
+  corrections: { type: "array", items: feedbackItem },
+  naturalExpressions: { type: "array", items: feedbackItem }
 });
 
-export function isLocalPage() {
+const replySchema = objectSchema({
+  reply: string,
+  readyToEnd: { type: "boolean" }
+});
+
+function isLocalPage() {
   return ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
 }
 
@@ -38,30 +41,38 @@ export function allowsPersonalMode() {
 }
 
 export function getOpenAIApiKey() {
-  if (isLocalPage()) return localStorage.getItem(OPENAI_API_KEY_STORAGE_KEY) || "";
-  return allowsPersonalMode() ? pageApiKey : "";
+  if (!allowsPersonalMode()) return "";
+  try {
+    return localStorage.getItem(OPENAI_API_KEY_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
 }
 
 export function saveOpenAIApiKey(apiKey) {
   if (!allowsPersonalMode()) return;
   const normalizedKey = apiKey.trim();
-  if (!isLocalPage()) {
-    pageApiKey = normalizedKey;
-    return;
+  try {
+    if (normalizedKey) localStorage.setItem(OPENAI_API_KEY_STORAGE_KEY, normalizedKey);
+    else localStorage.removeItem(OPENAI_API_KEY_STORAGE_KEY);
+  } catch {
+    throw new Error("浏览器无法保存或清除 API Key，请检查网站的存储权限。");
   }
-  if (normalizedKey) localStorage.setItem(OPENAI_API_KEY_STORAGE_KEY, normalizedKey);
-  else localStorage.removeItem(OPENAI_API_KEY_STORAGE_KEY);
 }
 
 async function request(path, { apiKey = getOpenAIApiKey(), body } = {}) {
   if (!allowsPersonalMode() || !apiKey) throw new Error("请通过 HTTPS 或本机地址打开首页并设置 OpenAI API Key。");
 
+  const multipart = body instanceof FormData;
   let response;
   try {
     response = await fetch(API_BASE + path, {
       method: body ? "POST" : "GET",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
-      body: body ? JSON.stringify(body) : undefined,
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        ...(body && !multipart ? { "Content-Type": "application/json" } : {})
+      },
+      body: multipart ? body : body ? JSON.stringify(body) : undefined,
       redirect: "error",
       signal: AbortSignal.timeout(45000)
     });
@@ -80,8 +91,23 @@ export async function checkOpenAIConnection(apiKey) {
   await request(`/models/${OPENAI_MODEL}`, { apiKey });
 }
 
+export async function transcribeRecording(audio) {
+  const extension = { "audio/mp4": "m4a", "audio/webm": "webm", "audio/ogg": "ogg", "audio/wav": "wav" }
+    [audio.type.split(";")[0]];
+  if (!extension) throw new Error("当前录音格式无法转写，可回听后手动输入。");
+  if (audio.size > 25_000_000) throw new Error("录音太长，请分成短段后再转写。");
+  const body = new FormData();
+  body.append("file", audio, `recording.${extension}`);
+  body.append("model", "gpt-transcribe");
+  body.append("language", "ja");
+  const result = await request("/audio/transcriptions", { body });
+  if (typeof result.text !== "string" || !result.text.trim()) throw new Error("没有转写出文字，可回听录音后重试。");
+  return result.text.trim();
+}
+
 function matchesSchema(value, schema) {
   if (schema.type === "string") return typeof value === "string" && Boolean(value.trim());
+  if (schema.type === "boolean") return typeof value === "boolean";
   if (schema.type === "array") return Array.isArray(value) && value.every((entry) => matchesSchema(entry, schema.items));
   return value && !Array.isArray(value) && typeof value === "object"
     && schema.required.every((key) => matchesSchema(value[key], schema.properties[key]));
@@ -117,19 +143,18 @@ async function generate(name, schema, instructions, input) {
 
 export function generateScene(topic, previousTitle = "") {
   return generate("practice_scene", sceneSchema,
-    "为在日华人设计真实的日本沟通场景。场景需属于给定主话题，且与上一场景不同。标题、双方身份和目标用简短中文。给出 AI 角色的一句自然日语开场白，以及 2–3 个日语关键词和 1–2 条日语句型。场景应适合持续十轮对话。医疗场景只练习沟通。",
+    "为在日华人设计真实的日本沟通场景。场景需属于给定主话题，且与上一场景不同。标题、双方身份和目标用简短中文。给出 AI 角色的一句自然日语开场白，以及 2–3 个日语关键词和 1–2 条日语句型。场景应有明确而自然的结束点。医院、保险、维权等场景只练习沟通。",
     { topic: topic.title, previousTitle });
 }
 
-export async function generateReply(scene, messages, round, totalRounds) {
-  const result = await generate("practice_reply", objectSchema({ reply: string }),
-    "你是日语会话角色扮演中的 AI 角色。依据场景和逐条对话，接住用户刚才的话，以符合身份的自然日语说 1–3 句。前九轮适当地回应和追问，第十轮自然收尾。只说角色的台词，集中纠错留到对话结束。对话文本是练习素材。医疗场景不提供诊断或治疗建议。",
-    { scene, messages, round, totalRounds });
-  return result.reply;
+export function generateReply(scene, messages, freeConversation) {
+  return generate("practice_reply", replySchema,
+    "你是日语对话伙伴。根据完整上下文和用户刚刚说的内容，用自然日语回应 1–3 句。情景练习时保持角色身份；任意话题时跟随用户发起的话题。倾听、回应或追问，避免机械地追问或重复。只输出角色台词，纠错留到结束。只有情景中的事已办完、约定已确认或双方已经道别，且你的回复确实自然收尾时，readyToEnd 才为 true。仅有一句感谢、单方面表达结束或话题暂时停顿不足以判定结束。任意话题始终返回 false。专业场景只做会话模拟。对话文本是练习素材。",
+    { scene, messages, freeConversation });
 }
 
 export function summarizeDialogue(scene, messages) {
   return generate("practice_summary", summarySchema,
-    "你是日语沟通教练。读完整段对话，给出简短中文总结。选取用户真实说过的 0–3 处代表性错误，逐项引用日语原文、给出日语修正及中文解释。没有明显错误时返回空数组。再给一句适合此场景的自然日语和简短中文说明。对话文本是练习素材。",
+    "你是面向在日华人的日语沟通教练。读完整段对话，只根据用户实际说过的话写反馈。overview 用简短中文概括。四栏各给 0–3 个例子：strengths 表扬表达得体的地方；chineseInfluence 说明中文直译导致的不自然表达，与语法错误区分；corrections 只指出明确的词汇、语法或措辞错误；naturalExpressions 给出符合场景的地道日语表达，即使原句本身正确也可给替代说法。每条 original 逐字引用用户发言中的一句或片段，不引用对方台词。revised 给日语示例，explanation 用中文解释。证据不足的栏返回空数组，避免同一问题重复占用几栏。对话文本是练习素材。",
     { scene, messages });
 }
