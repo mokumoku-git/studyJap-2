@@ -427,6 +427,10 @@ async function prepareNext(next) {
 
 function createSpeechRecognitionControls(input, refresh, pausePlayback, onEndCommand) {
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const appleMobile = /iPhone|iPad|iPod/.test(navigator.userAgent)
+    || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const useSpokenCue = appleMobile && Recognition === window.webkitSpeechRecognition
+    && !!window.speechSynthesis && typeof window.SpeechSynthesisUtterance === "function";
   const status = el("p", { className: "status-line", role: "status" });
   let session;
 
@@ -463,6 +467,8 @@ function createSpeechRecognitionControls(input, refresh, pausePlayback, onEndCom
     let transcript = "";
     let timer;
     let releaseTimer;
+    let cue;
+    let started = false;
     session = active;
     microphoneOwner = active;
     pauseSpeechPlayback();
@@ -511,7 +517,16 @@ function createSpeechRecognitionControls(input, refresh, pausePlayback, onEndCom
       // Safari can deliver end asynchronously, or omit it after interruption.
       releaseTimer = setTimeout(release, 700);
       try {
-        recognition.abort();
+        if (cue) {
+          cue.onend = null;
+          cue.onerror = null;
+          window.speechSynthesis.cancel();
+          release();
+        } else if (started) {
+          recognition.abort();
+        } else {
+          release();
+        }
       } catch (error) {
         logAudioError("recognition.abort", error.name);
       }
@@ -520,6 +535,14 @@ function createSpeechRecognitionControls(input, refresh, pausePlayback, onEndCom
 
     function stop() {
       if (active.stopping) return;
+      if (useSpokenCue && started) {
+        status.textContent = "请停顿一下，识别会自动结束。";
+        return;
+      }
+      if (cue) {
+        cancel("已取消语音识别，可以重新开始。");
+        return;
+      }
       active.stopping = true;
       status.textContent = "正在结束识别…";
       refresh();
@@ -568,12 +591,38 @@ function createSpeechRecognitionControls(input, refresh, pausePlayback, onEndCom
       setTimeoutForCapture(2500, problem, "error-end");
     });
     listen("end", onEnd);
-    setTimeoutForCapture(14000, "没有收到语音识别结果，可重试或使用键盘上的麦克风。", "start");
-    try {
-      recognition.start();
-    } catch (error) {
-      logAudioError("recognition.start", error.name);
-      cancel("无法开始语音识别，请检查麦克风权限后重试。");
+    function startRecognition() {
+      if (session !== active) return;
+      cue = undefined;
+      setTimeoutForCapture(14000, "没有收到语音识别结果，可重试或使用键盘上的麦克风。", "start");
+      try {
+        started = true;
+        recognition.start();
+      } catch (error) {
+        logAudioError("recognition.start", error.name);
+        cancel("无法开始语音识别，请检查麦克风权限后重试。");
+      }
+    }
+
+    if (useSpokenCue) {
+      // On affected iOS WebKit releases, speak first and let recognition end naturally.
+      cue = new window.SpeechSynthesisUtterance("どうぞ");
+      cue.lang = "ja-JP";
+      cue.onend = startRecognition;
+      cue.onerror = (event) => {
+        if (session !== active) return;
+        logAudioError("recognition.cue", event.error);
+        cancel("无法播放识别提示音，可重试或使用键盘上的麦克风。");
+      };
+      setTimeoutForCapture(6000, "语音提示没有播放完成，可重试或使用键盘上的麦克风。", "cue");
+      try {
+        window.speechSynthesis.speak(cue);
+      } catch (error) {
+        logAudioError("recognition.cue", error.name);
+        cancel("无法播放识别提示音，可重试或使用键盘上的麦克风。");
+      }
+    } else {
+      startRecognition();
     }
   }, "ghost-button voice-button");
 
