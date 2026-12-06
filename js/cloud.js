@@ -5,10 +5,15 @@ export const cloudConfigured = /^https:\/\/[a-z0-9]+\.supabase\.co$/i.test(SUPAB
 
 let instance;
 let user;
+let showPasswordSetup = false;
 const pageSize = 100;
 
 export function cloudUser() {
   return user;
+}
+
+export function cloudPasswordSetupRequested() {
+  return showPasswordSetup;
 }
 
 async function client() {
@@ -46,6 +51,7 @@ export async function initializeCloud() {
     const { error, data } = await sdk.auth.exchangeCodeForSession(code);
     if (error) return "登录链接已失效，或在不同浏览器打开。请在此浏览器重新发送。";
     user = data.user;
+    showPasswordSetup = true;
   } else {
     const { data } = await sdk.auth.getSession();
     user = data.session?.user;
@@ -53,17 +59,33 @@ export async function initializeCloud() {
   return "";
 }
 
-export async function sendCloudLogin(email) {
+export async function sendCloudSignup(email) {
   const sdk = await client();
   const url = new URL("./", window.location.href);
-  const { error } = await sdk.auth.signInWithOtp({
-    email, options: { emailRedirectTo: url.href, shouldCreateUser: true }
+  // This password is never saved locally or used to sign in. The user sets one after email verification.
+  const password = `Aa8!${crypto.randomUUID()}`;
+  const { error, data } = await sdk.auth.signUp({
+    email, password, options: { emailRedirectTo: url.href }
   });
+  if (["user_already_exists", "email_exists"].includes(error?.code)
+    || (!error && data?.user?.identities?.length === 0)) {
+    throw new Error("邮箱已经被使用。请点击「登录」或「更改密码」。");
+  }
   if (error) {
     if (error.status === 429) throw new Error("邮件发送过于频繁，请稍后重试。");
     if (error.code === "email_address_not_authorized") throw new Error("该邮箱未获项目邮件服务授权。");
     throw new Error("无法发送登录邮件，请确认邮箱和项目邮件设置。");
   }
+}
+
+export async function sendCloudPasswordReset(email) {
+  const sdk = await client();
+  const url = new URL("./", window.location.href);
+  const { error } = await sdk.auth.resetPasswordForEmail(email, { redirectTo: url.href });
+  if (!error) return;
+  if (error.status === 429) throw new Error("邮件发送过于频繁，请稍后重试。");
+  if (error.code === "email_address_not_authorized") throw new Error("该邮箱未获项目邮件服务授权。");
+  throw new Error("暂时无法发送密码重置邮件，请稍后重试。");
 }
 
 export async function signInCloudWithPassword(email, password) {
@@ -73,20 +95,24 @@ export async function signInCloudWithPassword(email, password) {
     if (error.status === 429) throw new Error("登录尝试过多，请稍后重试。");
     if (error.code === "email_not_confirmed") throw new Error("请先使用邮件里的链接验证邮箱。");
     if (error.code === "invalid_credentials") {
-      throw new Error("邮箱或密码有误。尚未设置密码时，请先通过邮件链接登录。");
+      throw new Error("邮箱或密码有误。尚未设置密码时，请点击「更改密码」。");
     }
     throw new Error("暂时无法登录，请检查网络后重试。");
   }
   user = data.user;
+  showPasswordSetup = false;
 }
 
 export async function setCloudPassword(password) {
   const sdk = await client();
   const { error } = await sdk.auth.updateUser({ password });
-  if (!error) return;
+  if (!error) {
+    showPasswordSetup = false;
+    return;
+  }
   if (error.code === "weak_password") throw new Error("密码不满足安全要求，请换一个更强的密码。");
   if (["reauthentication_needed", "session_not_found"].includes(error.code)) {
-    throw new Error("登录状态需要重新验证，请退出后用邮件链接登录再设置密码。");
+    throw new Error("登录状态需要重新验证，请退出后通过「更改密码」验证邮箱。");
   }
   if (error.code === "same_password") throw new Error("新密码与当前密码相同。");
   throw new Error("暂时无法保存密码，请稍后重试。");
@@ -97,6 +123,7 @@ export async function signOutCloud() {
   const { error } = await sdk.auth.signOut({ scope: "local" });
   if (error) throw new Error("暂时无法退出，请重试。");
   user = undefined;
+  showPasswordSetup = false;
 }
 
 export function encodeCloudRecord(record, userId) {

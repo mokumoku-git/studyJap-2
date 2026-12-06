@@ -7,8 +7,9 @@ import { currentRoute, navigate, setRenderer, startRouter } from "./router.js";
 import { deleteRecord, getRecord, getRecords, saveRecord } from "./storage.js";
 import { card, chips, el, patternList, resultBlock, topbar } from "./ui.js";
 import {
-  cloudConfigured, cloudUser, deleteCloudRecord, getCloudRecord, importCloudRecords,
-  initializeCloud, listCloudRecords, sendCloudLogin, setCloudPassword, signInCloudWithPassword, signOutCloud, writeCloudRecord
+  cloudConfigured, cloudPasswordSetupRequested, cloudUser, deleteCloudRecord, getCloudRecord, importCloudRecords,
+  initializeCloud, listCloudRecords, sendCloudSignup, sendCloudPasswordReset, setCloudPassword,
+  signInCloudWithPassword, signOutCloud, writeCloudRecord
 } from "./cloud.js";
 
 const app = document.querySelector("#app");
@@ -104,62 +105,69 @@ function emailLoginCard(status) {
     name: "password", type: "password", className: "api-key-input", autocomplete: "current-password",
     "aria-label": "账号密码", placeholder: "输入账号密码", hidden: true
   });
-  const send = button("发送登录链接", async () => {
+  async function sendEmail(reset) {
     if (!email.reportValidity()) return;
-    send.disabled = true;
-    login.disabled = true;
-    email.disabled = true;
-    status.textContent = "正在发送登录邮件…";
+    setBusy(true);
+    status.textContent = reset ? "正在发送密码重置邮件…" : "正在发送注册确认邮件…";
     try {
-      await sendCloudLogin(email.value.trim());
-      status.textContent = "请查收邮件，并在这个浏览器里打开登录链接。";
+      if (reset) {
+        await sendCloudPasswordReset(email.value.trim());
+        status.textContent = "若邮箱已注册，请查收重置邮件，在这个浏览器打开链接后设置新密码。";
+      } else {
+        await sendCloudSignup(email.value.trim());
+        status.textContent = "请查收注册邮件，在这个浏览器打开链接后设置密码。";
+      }
     } catch (error) {
       status.textContent = error.message;
     } finally {
-      send.disabled = false;
-      login.disabled = false;
-      email.disabled = false;
+      setBusy(false);
     }
-  }, "primary-button");
+  }
+  const send = button("发送登录链接", () => sendEmail(false), "primary-button");
+  const reset = button("更改密码", () => sendEmail(true), "text-button");
   const login = el("button", { type: "submit", className: "ghost-button", text: "登录", onClick: (event) => {
     if (!password.hidden) return;
     event.preventDefault();
     showPassword();
   } });
+  function setBusy(busy) {
+    for (const field of [send, login, reset, email, password]) field.disabled = busy;
+  }
   function showPassword() {
     password.hidden = false;
     password.required = true;
     password.focus();
-    status.textContent = "请输入邮箱和密码。首次注册或忘记密码，可以使用邮件链接。";
+    status.textContent = "请输入邮箱和密码。忘记密码时可以点击「更改密码」。";
   }
 
   return card([
     el("h2", { className: "section-title", text: "邮箱注册或登录" }),
     el("form", { className: "stack", onSubmit: async (event) => {
       event.preventDefault();
-        if (password.hidden) {
-          showPassword();
-          return;
-        }
-        if (!password.value) return;
-        for (const field of [send, login, email, password]) field.disabled = true;
-        status.textContent = "正在登录…";
+      if (password.hidden) {
+        showPassword();
+        return;
+      }
+      if (!password.value) return;
+      setBusy(true);
+      status.textContent = "正在登录…";
       try {
-          await signInCloudWithPassword(email.value.trim(), password.value);
-          cloudLoginNotice = "";
-          if (status.isConnected) render();
+        await signInCloudWithPassword(email.value.trim(), password.value);
+        cloudLoginNotice = "";
+        if (status.isConnected) render();
       } catch (error) {
         status.textContent = error.message;
       } finally {
-          password.value = "";
-          for (const field of [send, login, email, password]) field.disabled = false;
+        password.value = "";
+        setBusy(false);
       }
     } }, [
       el("label", { text: "邮箱", for: "cloud-email" }),
       email,
-        password,
+      password,
       el("p", { className: "status-line", text: "登录后即可设置 OpenAI API Key，并同步对话文字与分析。" }),
-        el("div", { className: "two-actions" }, [send, login])
+      el("div", { className: "two-actions" }, [send, login]),
+      reset
     ])
   ], "stack");
 }
@@ -171,8 +179,8 @@ function passwordSettings(email) {
   });
   const save = el("button", { type: "submit", className: "ghost-button", text: "保存密码" });
   const status = el("p", { className: "status-line", role: "status" });
-  return el("details", { className: "disclosure" }, [
-    el("summary", { text: "设置或更改登录密码" }),
+  return el("details", { className: "disclosure", open: cloudPasswordSetupRequested() }, [
+    el("summary", { text: "更改密码" }),
     el("form", { className: "stack", onSubmit: async (event) => {
       event.preventDefault();
       if (password.value.length < 8) return;
