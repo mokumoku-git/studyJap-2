@@ -1,5 +1,5 @@
 const CACHE_PREFIX = "studyjap-mvp-";
-const CACHE_NAME = CACHE_PREFIX + "v15";
+const CACHE_NAME = CACHE_PREFIX + "v17";
 const APP_SHELL = [
   "./",
   "./index.html",
@@ -14,6 +14,9 @@ const APP_SHELL = [
   "./js/questions.js",
   "./js/analysis.js",
   "./js/ui.js",
+  "./js/cloud.js",
+  "./js/supabase-config.js",
+  "./assets/vendor/supabase.js",
   "./assets/images/sakura-banner.jpg",
   "./assets/icons/icon.svg",
   "./assets/icons/icon-192.png",

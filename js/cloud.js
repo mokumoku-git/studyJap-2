@@ -1,0 +1,166 @@
+import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from "./supabase-config.js";
+
+export const cloudConfigured = /^https:\/\/[a-z0-9]+\.supabase\.co$/i.test(SUPABASE_URL)
+  && SUPABASE_PUBLISHABLE_KEY.startsWith("sb_publishable_");
+
+let instance;
+let user;
+const pageSize = 100;
+
+export function cloudUser() {
+  return user;
+}
+
+async function client() {
+  if (!cloudConfigured) throw new Error("云同步尚未配置。");
+  instance ??= new Promise((resolve, reject) => {
+    if (globalThis.supabase?.createClient) {
+      resolve();
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = new URL("../assets/vendor/supabase.js", import.meta.url);
+    script.onload = resolve;
+    script.onerror = () => {
+      script.remove();
+      reject(new Error("无法载入云同步组件。"));
+    };
+    document.head.append(script);
+  })
+    .then(() => globalThis.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+      auth: { flowType: "pkce", detectSessionInUrl: false }
+    }))
+    .catch((error) => { instance = undefined; throw error; });
+  return instance;
+}
+
+export async function initializeCloud() {
+  if (!cloudConfigured) return "";
+  const sdk = await client();
+  sdk.auth.onAuthStateChange((_event, session) => { user = session?.user; });
+  const url = new URL(window.location.href);
+  const code = url.searchParams.get("code");
+  if (code) {
+    url.searchParams.delete("code");
+    window.history.replaceState(null, "", url);
+    const { error, data } = await sdk.auth.exchangeCodeForSession(code);
+    if (error) return "登录链接已失效，或在不同浏览器打开。请在此浏览器重新发送。";
+    user = data.user;
+  } else {
+    const { data } = await sdk.auth.getSession();
+    user = data.session?.user;
+  }
+  return "";
+}
+
+export async function sendCloudLogin(email) {
+  const sdk = await client();
+  const url = new URL("./", window.location.href);
+  const { error } = await sdk.auth.signInWithOtp({
+    email, options: { emailRedirectTo: url.href, shouldCreateUser: true }
+  });
+  if (error) {
+    if (error.status === 429) throw new Error("邮件发送过于频繁，请稍后重试。");
+    if (error.code === "email_address_not_authorized") throw new Error("该邮箱未获项目邮件服务授权。");
+    throw new Error("无法发送登录邮件，请确认邮箱和项目邮件设置。");
+  }
+}
+
+export async function signOutCloud() {
+  const sdk = await client();
+  const { error } = await sdk.auth.signOut({ scope: "local" });
+  if (error) throw new Error("暂时无法退出，请重试。");
+  user = undefined;
+}
+
+export function encodeCloudRecord(record, userId) {
+  const scene = record.scene || {
+    title: record.questionTitle || record.purpose || "日语练习",
+    userRole: record.role || "练习者", aiRole: "对话伙伴", goal: ""
+  };
+  const { title, userRole, aiRole, goal, opening, keywords, patterns, explanation } = scene;
+  const messages = (record.messages || (record.original ? [{role: "user", text: record.original}] : []))
+    .filter((message) => ["user", "assistant"].includes(message.role) && typeof message.text === "string")
+    .map(({ role, text }) => ({ role, text }));
+  return {
+    id: String(record.id), user_id: userId,
+    topic: record.topic || record.scenario || "任意话题",
+    scene: { title, userRole, aiRole, goal, opening, keywords, patterns, explanation },
+    messages,
+    analysis: record.summary || (record.corrected ? {
+      overview: record.thinking || record.explanation || "旧版练习",
+      corrections: [{ original: record.original, corrected: record.corrected, explanation: "" }],
+      natural: record.corrected, explanation: record.thinking || record.explanation || ""
+    } : null),
+    status: record.status || "completed",
+    mode: record.mode === "demo" ? "demo" : "personal",
+    created_at: record.createdAt,
+    completed_at: record.completedAt || (record.status === "in_progress" ? null : record.createdAt)
+  };
+}
+
+function decodeCloudRecord(row) {
+  return {
+    id: row.id, topic: row.topic, scene: row.scene, messages: row.messages, summary: row.analysis,
+    status: row.status, mode: row.mode, createdAt: row.created_at, updatedAt: row.updated_at,
+    completedAt: row.completed_at, revision: row.revision
+  };
+}
+
+async function recordsFor(userId) {
+  const sdk = await client();
+  if (!user || user.id !== userId) throw new Error("请重新登录云同步账号。");
+  return sdk.from("practice_sessions");
+}
+
+export async function listCloudRecords(userId) {
+  const records = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const table = await recordsFor(userId);
+    const { error, data } = await table.select().eq("user_id", userId)
+      .order("created_at", { ascending: false }).order("id").range(offset, offset + pageSize - 1);
+    if (error) throw new Error("无法读取云端历史，请检查网络和项目配置。");
+    records.push(...data.map(decodeCloudRecord));
+    if (data.length < pageSize) return records;
+  }
+}
+
+export async function getCloudRecord(userId, id) {
+  const table = await recordsFor(userId);
+  const { error, data } = await table.select().eq("user_id", userId).eq("id", id).maybeSingle();
+  if (error) throw new Error("无法读取这条云端练习。");
+  return data ? decodeCloudRecord(data) : null;
+}
+
+export async function writeCloudRecord(userId, record, revision) {
+  const table = await recordsFor(userId);
+  const row = encodeCloudRecord(record, userId);
+  if (revision === undefined) {
+    const { error } = await table.insert(row);
+    if (error) throw new Error(error.code === "23505" ? "云端已有这条记录，请从云端历史重新打开。" : "无法同步到云端，请稍后重试。");
+    return 0;
+  }
+  const { error, data } = await table.update({ ...row, revision: revision + 1, updated_at: new Date().toISOString() })
+    .eq("user_id", userId).eq("id", row.id).eq("revision", revision).select("revision").maybeSingle();
+  if (error) throw new Error("无法同步到云端，请稍后重试。");
+  if (!data) throw new Error("这条记录已在其他设备修改或删除，请重新打开云端历史。");
+  return data.revision;
+}
+
+export async function importCloudRecords(userId, records) {
+  const rows = records.filter((record) => record?.id && record.createdAt && !Number.isNaN(Date.parse(record.createdAt)))
+    .map((record) => encodeCloudRecord(record, userId));
+  for (let index = 0; index < rows.length; index += 50) {
+    const table = await recordsFor(userId);
+    const { error } = await table.upsert(rows.slice(index, index + 50), {
+      onConflict: "user_id,id", ignoreDuplicates: true
+    });
+    if (error) throw new Error("导入未全部完成，可以重试，已导入的记录会跳过。");
+  }
+}
+
+export async function deleteCloudRecord(userId, id) {
+  const table = await recordsFor(userId);
+  const { error } = await table.delete().eq("user_id", userId).eq("id", id);
+  if (error) throw new Error("无法删除云端记录，请重试。");
+}

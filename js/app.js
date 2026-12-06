@@ -6,6 +6,10 @@ import { freeScene, getDemoReply, getDemoScene, getDemoSummary, isEndCommand, to
 import { currentRoute, navigate, setRenderer, startRouter } from "./router.js";
 import { deleteRecord, getRecord, getRecords, saveRecord } from "./storage.js";
 import { card, chips, el, patternList, resultBlock, topbar } from "./ui.js";
+import {
+  cloudConfigured, cloudUser, deleteCloudRecord, getCloudRecord, importCloudRecords,
+  initializeCloud, listCloudRecords, sendCloudLogin, signOutCloud, writeCloudRecord
+} from "./cloud.js";
 
 const app = document.querySelector("#app");
 let mode = "demo";
@@ -14,6 +18,8 @@ let session;
 let nextPractice;
 let leaveScreen = () => {};
 let microphoneOwner;
+let cloudLoginNotice = "";
+let cloudReady;
 
 function logAudioError(operation, code) {
   console.warn("[StudyJap audio]", operation, code);
@@ -31,7 +37,15 @@ function render(route = currentRoute()) {
 
   if (route === "/topics") renderTopics();
   else if (route === "/practice") renderPractice();
-  else if (route.startsWith("/result/")) renderResult(route.slice("/result/".length));
+  else if (route === "/cloud") renderCloud();
+  else if (route.startsWith("/cloud/result/") || route.startsWith("/result/")) {
+    const fromCloud = route.startsWith("/cloud/result/");
+    try {
+      renderResult(decodeURIComponent(route.split("/").at(-1)), fromCloud);
+    } catch {
+      navigate(fromCloud ? "/cloud" : "/history");
+    }
+  }
   else if (route === "/history") renderHistory();
   else renderHome();
 }
@@ -46,29 +60,68 @@ function button(text, onClick, className = "ghost-button", options = {}) {
   return el("button", { type: "button", text, onClick, className, ...options });
 }
 
-function renderHome() {
+async function renderHome() {
+  const banner = el("img", { className: "home-sakura", src: "./assets/images/sakura-banner.jpg", alt: "春日绽放的浅粉色樱花" });
+  const status = el("p", { className: "status-line", role: "status", text: cloudConfigured ? "正在检查邮箱登录状态…" : "" });
+  const controls = el("div", { className: "stack" });
+  const demoButton = button("体验 Demo", () => {
+    mode = "demo";
+    navigate("/topics");
+  }, "ghost-button");
+  const main = screen([banner, status, controls, demoButton], "home");
+
+  await cloudReady;
+  if (!main.isConnected) return;
+  status.textContent = cloudLoginNotice;
+  const account = cloudUser();
+  if (cloudConfigured && !account) {
+    controls.append(emailLoginCard(status));
+    return;
+  }
+
   const supportsAI = allowsPersonalMode();
   const startButton = button("进入 AI 练习", () => {
     mode = "personal";
     navigate("/topics");
   }, "primary-button", { disabled: !getOpenAIApiKey() });
-  const demoButton = button("体验 Demo", () => {
-    mode = "demo";
-    navigate("/topics");
-  }, "ghost-button");
+  controls.append(card([
+    el("h2", { className: "section-title", text: "AI 运行模式" }),
+    account && el("p", { className: "status-line", text: `已登录 · ${account.email}` }),
+    supportsAI ? createApiKeyControls(startButton, demoButton) : el("p", {
+      className: "prompt-copy",
+      text: "请通过 HTTPS 或本机地址打开首页来使用 AI 练习。"
+    }),
+    supportsAI && startButton
+  ], "stack"));
+  if (account) controls.append(button("云同步", () => navigate("/cloud"), "text-button"));
+}
 
-  screen([
-    el("img", { className: "home-sakura", src: "./assets/images/sakura-banner.jpg", alt: "春日绽放的浅粉色樱花" }),
-    card([
-      el("h2", { className: "section-title", text: "AI 运行模式" }),
-      demoButton,
-      supportsAI ? createApiKeyControls(startButton, demoButton) : el("p", {
-        className: "prompt-copy",
-        text: "当前地址可以体验 Demo。请通过 HTTPS 或本机地址打开首页来使用 AI 练习。"
-      }),
-      supportsAI && startButton
-    ], "stack")
-  ], "home");
+function emailLoginCard(status) {
+  const email = el("input", {
+    id: "cloud-email", className: "api-key-input", type: "email", required: true, autocomplete: "email"
+  });
+  const submit = el("button", { type: "submit", className: "primary-button", text: "发送登录链接" });
+  return card([
+    el("h2", { className: "section-title", text: "邮箱注册或登录" }),
+    el("form", { className: "stack", onSubmit: async (event) => {
+      event.preventDefault();
+      submit.disabled = true;
+      status.textContent = "正在发送登录邮件…";
+      try {
+        await sendCloudLogin(email.value.trim());
+        status.textContent = "请查收邮件，并在这个浏览器里打开登录链接。";
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        submit.disabled = false;
+      }
+    } }, [
+      el("label", { text: "邮箱", for: "cloud-email" }),
+      email,
+      el("p", { className: "status-line", text: "登录后即可设置 OpenAI API Key，并同步对话文字与分析。" }),
+      submit
+    ])
+  ], "stack");
 }
 
 function createApiKeyControls(startButton, demoButton) {
@@ -178,7 +231,8 @@ function renderTopics() {
     resume,
     list,
     status,
-    button("历史记录", () => navigate("/history"), "text-button")
+    button("历史记录", () => navigate("/history"), "text-button"),
+    button("云同步", () => navigate("/cloud"), "text-button")
   ]);
 }
 
@@ -188,7 +242,52 @@ function beginPractice(topic, scene, practiceMode) {
     topic, scene, mode: practiceMode,
     messages: scene.opening ? [{ role: "assistant", text: scene.opening }] : [],
     recordings: [],
-    draft: "", round: 0
+    draft: "", round: 0, startedAt: new Date().toISOString(),
+    cloudOwner: cloudUser()?.id
+  };
+  navigate("/practice");
+}
+
+function syncPractice(practice) {
+  if (!practice.cloudOwner) return;
+  const record = practice.record || {
+    id: practice.id, createdAt: practice.startedAt, mode: practice.mode,
+    topic: practice.topic?.title || freeScene.title, scene: practice.scene,
+    messages: [...practice.messages], status: "in_progress"
+  };
+  if (practice.record) {
+    practice.cloudSaving = true;
+    practice.refreshCloudStatus?.();
+  }
+  practice.cloudQueue = (practice.cloudQueue || Promise.resolve()).then(async () => {
+    try {
+      practice.cloudRevision = await writeCloudRecord(practice.cloudOwner, record, practice.cloudRevision);
+      practice.cloudError = "";
+      if (record.summary) practice.synced = true;
+    } catch (error) {
+      practice.cloudError = error.message;
+    }
+    if (record.summary) practice.cloudSaving = false;
+    practice.refreshSyncStatus?.();
+    practice.refreshCloudStatus?.();
+  });
+}
+
+function resumeCloudPractice(record, owner) {
+  if (record.mode === "personal" && !getOpenAIApiKey()) {
+    throw new Error("请先在首页设置这一设备的 OpenAI API Key，再继续 AI 练习。");
+  }
+  if (session?.id === record.id && session.cloudOwner === owner && !session.finished
+    && (session.cloudRevision ?? -1) >= record.revision) {
+    navigate("/practice");
+    return;
+  }
+  mode = record.mode;
+  const topic = topics.find((choice) => choice.title === record.topic);
+  session = {
+    id: record.id, scene: record.scene, topic, mode, messages: [...record.messages], recordings: [],
+    startedAt: record.createdAt, draft: "", round: record.messages.filter((message) => message.role === "user").length,
+    cloudOwner: owner, cloudRevision: record.revision
   };
   navigate("/practice");
 }
@@ -223,6 +322,7 @@ function renderPractice() {
   input.value = practice.draft;
 
   const status = el("p", { className: "status-line", role: "status" });
+  const syncStatus = el("p", { className: "status-line", role: "status" });
   const send = el("button", { className: "primary-button send-button", type: "submit", text: "发送" });
   const speech = createSpeechRecognitionControls(input, updateControls, () => recorder.pausePlayback(), isFree ? endFromSpeech : null);
   const recorder = createRecorderControls(practice.recordings, updateControls, practice.mode === "personal" ? (text) => {
@@ -256,6 +356,7 @@ function renderPractice() {
     summaryButton.hidden = finished && !!practice.pending;
     summaryButton.disabled = !!practice.pending || recording || speech.listening();
     status.textContent = practice.pending || practice.error || "";
+    practice.refreshSyncStatus();
   }
 
   function endPractice() {
@@ -311,6 +412,7 @@ function renderPractice() {
       practice.messages.push(userMessage, aiMessage);
       practice.round += 1;
       practice.draft = "";
+      syncPractice(practice);
     } catch (error) {
       practice.error = error.message;
     }
@@ -326,6 +428,7 @@ function renderPractice() {
     log.scrollTop = log.scrollHeight;
     updateControls();
   };
+  practice.refreshSyncStatus = () => { syncStatus.textContent = practice.cloudError || ""; };
   function releaseCapture() {
     speech.cancel("语音识别已停止，可以重新开始。");
     recorder.cancel("录音已停止，可以重新开始。");
@@ -341,6 +444,7 @@ function renderPractice() {
     speech.dispose();
     recorder.dispose();
     practice.refresh = undefined;
+    practice.refreshSyncStatus = undefined;
   };
 
   screen([
@@ -361,6 +465,7 @@ function renderPractice() {
       recorder.controls
     ]),
     status,
+    syncStatus,
     endHint,
     summaryButton
   ], "practice");
@@ -378,7 +483,7 @@ async function finishPractice(practice, refresh) {
       ? await summarizeDialogue(practice.scene, practice.messages)
       : getDemoSummary(practice.scene);
     const record = {
-      id: practice.id, createdAt: practice.completedAt,
+      id: practice.id, createdAt: practice.startedAt, completedAt: practice.completedAt, mode: practice.mode,
       topic: practice.topic?.title || freeScene.title,
       scene: practice.scene, messages: practice.messages,
       summary: practice.summary, recordings: practice.recordings
@@ -389,6 +494,7 @@ async function finishPractice(practice, refresh) {
       throw new Error("无法保存历史记录。请检查浏览器存储空间后重试。");
     }
     practice.record = record;
+    syncPractice(practice);
     if (practice === session) {
       nextPractice = practice.topic
         ? { recordId: record.id, mode: practice.mode, topic: practice.topic, previousTitle: practice.scene.title }
@@ -878,23 +984,32 @@ function nextPracticeCard(next) {
   return panel;
 }
 
-async function renderResult(id) {
+async function renderResult(id, fromCloud = false) {
+  const historyRoute = fromCloud ? "/cloud" : "/history";
   const status = el("p", { className: "status-line", role: "status", text: "正在读取记录…" });
-  const main = screen([topbar("练习总结", () => navigate("/history")), status]);
+  const main = screen([topbar(fromCloud ? "云端练习" : "练习总结", () => navigate(historyRoute)), status]);
+  if (fromCloud) await cloudReady;
+  if (!main.isConnected) return;
+  const owner = fromCloud ? cloudUser()?.id : undefined;
   let record;
   try {
-    record = await getRecord(id);
-  } catch {
-    status.textContent = "暂时无法读取这条记录。";
+    if (fromCloud && !owner) {
+      navigate(historyRoute);
+      return;
+    }
+    record = fromCloud ? await getCloudRecord(owner, id) : await getRecord(id);
+  } catch (error) {
+    status.textContent = fromCloud ? error.message : "暂时无法读取这条记录。";
     return;
   }
   if (!main.isConnected) return;
   if (!record) {
-    navigate("/history");
+    navigate(historyRoute);
     return;
   }
 
-  const next = nextPractice?.recordId === id ? nextPractice : null;
+  const next = !fromCloud && nextPractice?.recordId === id ? nextPractice : null;
+  const savedPractice = !fromCloud && session?.record?.id === id && session.cloudOwner ? session : null;
   const urls = (record.recordings || []).map((blob) => URL.createObjectURL(blob));
   const recordings = urls.length ? card([
     el("h2", { className: "section-title", text: "我的录音" }),
@@ -907,17 +1022,23 @@ async function renderResult(id) {
   leaveScreen = () => {
     for (const url of urls) URL.revokeObjectURL(url);
     if (next) next.refresh = undefined;
+    if (savedPractice) savedPractice.refreshCloudStatus = undefined;
   };
 
   const remove = button("删除这条记录", async () => {
-    if (!window.confirm("删除这条练习和关联录音？删除后无法恢复。")) return;
+    if (!window.confirm(fromCloud ? "删除这条云端练习？" : "删除这条练习和关联录音？删除后无法恢复。")) return;
     remove.disabled = true;
     status.textContent = "";
     try {
-      await deleteRecord(id);
-      if (session?.record?.id === id) session = undefined;
-      if (nextPractice?.recordId === id) nextPractice = undefined;
-      if (main.isConnected) navigate("/history");
+      if (fromCloud) {
+        await deleteCloudRecord(owner, id);
+        if (session?.id === id && session.cloudOwner === owner) session.cloudOwner = undefined;
+      } else {
+        await deleteRecord(id);
+        if (session?.record?.id === id) session = undefined;
+        if (nextPractice?.recordId === id) nextPractice = undefined;
+      }
+      if (main.isConnected) navigate(historyRoute);
     } catch {
       status.textContent = "暂时无法删除这条记录，请重试。";
       remove.disabled = false;
@@ -925,13 +1046,23 @@ async function renderResult(id) {
   }, "text-button");
 
   status.textContent = "";
+  const cloudSyncStatus = el("p", { className: "status-line", role: "status" });
+  const retrySync = savedPractice && button("重试同步", () => syncPractice(savedPractice), "text-button");
+  if (savedPractice) {
+    savedPractice.refreshCloudStatus = () => {
+      cloudSyncStatus.textContent = savedPractice.cloudError || (savedPractice.synced ? "已保存到云端" : "正在同步文字与分析…");
+      retrySync.hidden = !savedPractice.cloudError;
+      retrySync.disabled = !!savedPractice.cloudSaving;
+    };
+    savedPractice.refreshCloudStatus();
+  }
   main.append(
     card([
       el("p", { className: "status-line", text: record.topic || record.scenario }),
       el("h2", { className: "prompt-title", text: record.scene?.title || record.questionTitle || "日语练习" })
     ], "prompt"),
-    ...(record.summary ? [
-      ...summarySections(record.summary),
+    ...(record.summary || fromCloud ? [
+      ...(record.summary ? summarySections(record.summary) : []),
       el("details", { className: "disclosure" }, [
         el("summary", { text: "查看本次对话" }),
         dialogueList(record.messages, record.scene)
@@ -941,7 +1072,14 @@ async function renderResult(id) {
       resultBlock("修正版", record.corrected, false, "ja"),
       resultBlock("中文说明", record.thinking || record.explanation)
     ]),
-    ...[recordings, nextPanel].filter(Boolean),
+    ...[recordings, nextPanel, savedPractice && cloudSyncStatus, retrySync].filter(Boolean),
+    ...(record.status === "in_progress" ? [button("继续这次练习", () => {
+      try {
+        resumeCloudPractice(record, owner);
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    }, "primary-button")] : []),
     button("选择主话题", () => navigate("/topics")),
     remove
   );
@@ -954,6 +1092,7 @@ async function renderHistory() {
     topbar("历史记录", () => navigate("/topics")),
     status,
     list,
+    button("云同步", () => navigate("/cloud"), "text-button"),
     button("返回首页", () => navigate("/"))
   ]);
   try {
@@ -963,27 +1102,96 @@ async function renderHistory() {
     if (!records.length && !warning) {
       list.append(card([el("p", { className: "empty", text: "完成一次练习后，记录会显示在这里。" })]));
     }
-    let currentDay;
-    for (const record of records) {
-      const date = new Date(record.createdAt);
-      const hasDate = !Number.isNaN(date.getTime());
-      const day = hasDate ? date.toLocaleDateString("zh-CN") : "日期未知";
-      if (day !== currentDay) {
-        list.append(el("h2", { className: "section-title history-day", text: day }));
-        currentDay = day;
-      }
-      list.append(historyItem(record, hasDate ? date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : ""));
-    }
+    appendHistoryItems(list, records);
   } catch {
     status.textContent = "暂时无法读取历史记录，请重试。";
   }
 }
 
-function historyItem(record, time) {
+async function renderCloud() {
+  const status = el("p", { className: "status-line", role: "status", text: "正在读取登录状态…" });
+  const content = el("div", { className: "history-list" });
+  const main = screen([topbar("云同步", () => navigate("/topics")), status, content]);
+  await cloudReady;
+  if (!main.isConnected) return;
+  status.textContent = cloudLoginNotice;
+  if (!cloudConfigured) {
+    status.textContent = "云同步尚未连接到 Supabase。你仍可在本机练习和查看记录。";
+    return;
+  }
+  const account = cloudUser();
+  if (!account) {
+    content.append(emailLoginCard(status));
+    return;
+  }
+  const recordList = el("section", { className: "history-list" });
+  async function refreshCloudHistory() {
+    const records = await listCloudRecords(account.id);
+    recordList.replaceChildren();
+    appendHistoryItems(recordList, records, true);
+    if (!records.length) recordList.append(el("p", { className: "status-line", text: "云端还没有练习。" }));
+  }
+  const upload = button("导入本机文字历史", async () => {
+    if (!window.confirm("将这个浏览器里的练习文字和分析上传到当前账号？")) return;
+    upload.disabled = true;
+    status.textContent = "正在导入…";
+    try {
+      const { records, warning } = await getRecords();
+      await importCloudRecords(account.id, records);
+      await refreshCloudHistory();
+      status.textContent = warning || "导入完成。已有记录已跳过。";
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      upload.disabled = false;
+    }
+  });
+  content.append(
+    card([
+      el("p", { className: "status-line", text: account.email }),
+      upload,
+      button("退出云同步", async () => {
+        try {
+          await signOutCloud();
+          mode = "demo";
+          session = undefined;
+          nextPractice = undefined;
+          if (main.isConnected) navigate("/");
+        } catch (error) {
+          status.textContent = error.message;
+        }
+      }, "text-button")
+    ], "stack"),
+    recordList
+  );
+  try {
+    await refreshCloudHistory();
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
+function appendHistoryItems(list, records, fromCloud = false) {
+  let currentDay;
+  for (const record of records) {
+    const date = new Date(record.createdAt);
+    const hasDate = !Number.isNaN(date.getTime());
+    const day = hasDate ? date.toLocaleDateString("zh-CN") : "日期未知";
+    if (day !== currentDay) {
+      list.append(el("h2", { className: "section-title history-day", text: day }));
+      currentDay = day;
+    }
+    list.append(historyItem(record, hasDate ? date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : "", fromCloud));
+  }
+}
+
+function historyItem(record, time, fromCloud = false) {
   const title = record.scene?.title || record.questionTitle || record.purpose || "日语练习";
   const details = [record.topic || record.scenario];
+  if (fromCloud) details.push(record.status === "completed" ? "已完成" : "练习中");
   if (record.recordings?.length) details.push(`${record.recordings.length} 段录音`);
-  return el("button", { className: "history-item", type: "button", onClick: () => navigate(`/result/${record.id}`) }, [
+  return el("button", { className: "history-item", type: "button", onClick: () =>
+    navigate(`${fromCloud ? "/cloud" : ""}/result/${encodeURIComponent(record.id)}`) }, [
     el("span", { className: "history-date", text: time, hidden: !time }),
     el("span", { className: "history-title", text: title }),
     el("span", { className: "history-excerpt", text: details.filter(Boolean).join(" · ") })
@@ -994,5 +1202,10 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("./service-worker.js", { updateViaCache: "none" }).catch(console.warn);
 }
 
+const returningFromEmail = cloudConfigured && new URLSearchParams(window.location.search).has("code");
+cloudReady = initializeCloud()
+  .then((notice) => { cloudLoginNotice = notice; })
+  .catch(() => { cloudLoginNotice = "暂时无法连接云同步服务，请检查网络。"; });
 setRenderer(render);
 startRouter();
+if (returningFromEmail) cloudReady.then(() => navigate("/"));
