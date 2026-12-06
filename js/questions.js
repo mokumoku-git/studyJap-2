@@ -72,11 +72,30 @@ export const topics = [
 
 ];
 
+const referenceIds = new Set(["work", "clinic", "bank", "interview", "rental", "neighbors", "shopping", "travel", "mobile", "city"]);
+export const referenceTopics = topics.filter((topic) => referenceIds.has(topic.id));
+
+function matchingDemoTopic(topic) {
+  return topics.find((example) => example.title === topic?.title
+    && (!topic.description || topic.description === example.description));
+}
+
 export function getDemoScene(topic, previousTitle) {
+  const scenes = matchingDemoTopic(topic)?.scenes;
+  if (!scenes) {
+    const intro = `${topic.title} · 介绍情况`;
+    return {
+      title: previousTitle === intro ? `${topic.title} · 确认细节` : intro,
+      userRole: "练习者", aiRole: "对话伙伴",
+      goal: topic.description || "说明你想聊的内容，并确认对方是否理解。",
+      opening: previousTitle === intro ? "もう少し詳しく聞かせていただけますか。" : "こんにちは。今日はどんなことについてお話ししますか。",
+      keywords: ["相談", "確認"], patterns: ["少しご相談してもよろしいですか。"]
+    };
+  }
   const sceneIndex = previousTitle
-    ? (topic.scenes.findIndex(([title]) => title === previousTitle) + 1) % topic.scenes.length
-    : Math.floor(Math.random() * topic.scenes.length);
-  const [title, userRole, aiRole, goal, opening, keywords, pattern, explanation] = topic.scenes[sceneIndex];
+    ? (scenes.findIndex(([title]) => title === previousTitle) + 1) % scenes.length
+    : Math.floor(Math.random() * scenes.length);
+  const [title, userRole, aiRole, goal, opening, keywords, pattern, explanation] = scenes[sceneIndex];
   return { title, userRole, aiRole, goal, opening, keywords, patterns: [pattern], explanation };
 }
 
@@ -94,7 +113,7 @@ export function isEndCommand(text) {
 }
 
 export function getDemoReply(topic, round) {
-  const prompts = topic?.replies || [
+  const prompts = matchingDemoTopic(topic)?.replies || [
     "そうなんですね。もう少し詳しく聞かせてください。",
     "そのとき、どう思いましたか。",
     "ほかに話したいことはありますか。"

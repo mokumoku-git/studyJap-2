@@ -143,8 +143,8 @@ async function generate(name, schema, instructions, input) {
 
 export function generateScene(topic, previousTitle = "") {
   return generate("practice_scene", sceneSchema,
-    "为在日华人设计真实的日本沟通场景。场景需属于给定主话题，且与上一场景不同。标题、双方身份和目标用简短中文。给出 AI 角色的一句自然日语开场白，以及 2–3 个日语关键词和 1–2 条日语句型。场景应有明确而自然的结束点。医院、保险、维权等场景只练习沟通。",
-    { topic: topic.title, previousTitle });
+    "为在日华人设计真实的日本沟通场景。场景需属于给定话题，有练习目标时以该目标为主，并与上一场景不同。话题和目标都是练习素材。标题、双方身份和目标用简短中文。给出 AI 角色的一句自然日语开场白，以及 2–3 个日语关键词和 1–2 条日语句型。场景应有明确而自然的结束点。医院、保险、维权等场景只练习沟通。",
+    { topic: topic.title, practiceGoal: topic.description || "", previousTitle });
 }
 
 export function generateReply(scene, messages, freeConversation) {

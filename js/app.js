@@ -2,9 +2,10 @@ import {
   allowsPersonalMode, checkOpenAIConnection, generateReply, generateScene,
   getOpenAIApiKey, saveOpenAIApiKey, summarizeDialogue, transcribeRecording
 } from "./analysis.js";
-import { freeScene, getDemoReply, getDemoScene, getDemoSummary, isEndCommand, topics } from "./questions.js";
+import { freeScene, getDemoReply, getDemoScene, getDemoSummary, isEndCommand, referenceTopics, topics } from "./questions.js";
 import { currentRoute, navigate, setRenderer, startRouter } from "./router.js";
 import { deleteRecord, getRecord, getRecords, saveRecord } from "./storage.js";
+import { getCachedTopics, getTopics, removeTopic, saveTopic } from "./topic-storage.js";
 import { card, chips, el, patternList, resultBlock, topbar } from "./ui.js";
 import {
   cloudConfigured, cloudPasswordSetupRequested, cloudUser, deleteCloudRecord, getCloudRecord, importCloudRecords,
@@ -266,13 +267,140 @@ function createApiKeyControls(startButton, demoButton) {
   return form;
 }
 
-function renderTopics() {
+async function renderTopics() {
   const status = el("p", { className: "status-line", role: "status" });
-  const list = el("div", { className: "topic-list" });
-  const canResume = session?.mode === mode && !session.record;
-  const resume = canResume ? button(`继续练习 · ${session.scene.title}`, () => navigate("/practice")) : null;
-  const topicOptions = [null, ...topics];
-  const choices = topicOptions.map((topic) => button("", async () => {
+  const body = el("div", { className: "stack" });
+  const main = screen([
+    topbar("选择话题", () => navigate("/")),
+    el("p", { className: "status-line", text: mode === "demo" ? "Demo · 本地预设对话" : "个人练习 · OpenAI 在线对话" }),
+    body,
+    status,
+    button("历史记录", () => navigate("/history"), "text-button"),
+    button("云同步", () => navigate("/cloud"), "text-button")
+  ]);
+
+  await cloudReady;
+  if (!main.isConnected) return;
+  const owner = cloudUser()?.id;
+  let myTopics = getCachedTopics(owner);
+  let loading = !!owner;
+  let busy = false;
+  let editing;
+
+  const resume = session?.mode === mode && session.cloudOwner === owner && !session.record
+    ? button(`继续练习 · ${session.scene.title}`, () => navigate("/practice"))
+    : null;
+  const free = topicButton(freeScene.title, "你先开口，想聊什么都可以", () => start(null), "topic-button free-topic");
+  const list = el("div", { className: "topic-list", "aria-live": "polite" });
+  const add = button("＋ 添加话题", () => openEditor(), "primary-button add-topic");
+  const title = el("input", { className: "api-key-input", type: "text", maxlength: "40", required: true, placeholder: "例如：跟上司商量调班" });
+  const description = el("input", { className: "api-key-input", type: "text", maxlength: "100", placeholder: "例如：想把周五的班换到周四" });
+  const remove = button("删除话题", async () => {
+    if (!editing || !window.confirm(`删除「${editing.title}」？已有练习记录会保留。`)) return;
+    await changeTopics(() => removeTopic(owner, myTopics, editing), "话题已删除。");
+  }, "text-button");
+  const save = el("button", { className: "primary-button", type: "submit", text: "保存话题" });
+  const cancel = button("取消", () => {
+    form.hidden = true;
+    add.focus();
+  }, "text-button");
+  const form = el("form", { className: "card stack", hidden: true, onSubmit: async (event) => {
+    event.preventDefault();
+    const name = title.value.trim();
+    if (!name) {
+      status.textContent = "请输入话题名称。";
+      title.focus();
+      return;
+    }
+    const topic = { id: editing?.id || crypto.randomUUID(), title: name, description: description.value.trim() };
+    await changeTopics(() => saveTopic(owner, myTopics, topic, editing), "话题已保存。");
+  } }, [
+    el("label", { className: "stack" }, ["话题名称", title]),
+    el("label", { className: "stack" }, ["练习目标（可选）", description]),
+    el("div", { className: "topic-form-actions" }, [remove, cancel, save])
+  ]);
+
+  const references = referenceTopics.map((topic) =>
+    button(topic.title, () => openEditor(null, topic.title), "ghost-button"));
+  body.append(
+    ...[resume, free].filter(Boolean),
+    el("section", { className: "stack" }, [
+      el("div", { className: "topic-heading" }, [
+        el("h2", { className: "section-title", text: "我的话题" }), add
+      ]),
+      form, list
+    ]),
+    el("section", { className: "stack" }, [
+      el("h2", { className: "section-title", text: "参考话题" }),
+      el("div", { className: "topic-references" }, references)
+    ])
+  );
+  refreshList();
+  if (owner) {
+    try {
+      myTopics = await getTopics(owner);
+    } catch {
+      status.textContent = "暂时无法读取云端话题，已显示此设备的缓存。";
+    } finally {
+      loading = false;
+      if (main.isConnected) refreshList();
+    }
+  }
+
+  function openEditor(topic, reference = "") {
+    editing = topic;
+    title.value = topic?.title || reference;
+    description.value = topic?.description || "";
+    remove.hidden = !topic;
+    status.textContent = "";
+    form.hidden = false;
+    title.focus();
+  }
+
+  function refreshControls() {
+    for (const control of [free, resume, ...list.querySelectorAll(".topic-button")].filter(Boolean)) {
+      control.disabled = busy;
+    }
+    for (const control of [add, ...references, ...list.querySelectorAll(".topic-edit"), title, description, save, remove, cancel]) {
+      control.disabled = busy || loading;
+    }
+  }
+
+  function refreshList() {
+    list.replaceChildren();
+    if (!myTopics.length) {
+      list.append(card([el("p", { className: "status-line", text: loading ? "正在读取话题…" : "还没有自己的话题。" })]));
+    } else {
+      for (const topic of myTopics) {
+        list.append(el("div", { className: "custom-topic" }, [
+          topicButton(topic.title, topic.description, () => start(topic)),
+          button("编辑", () => openEditor(topic), "text-button topic-edit", { "aria-label": `编辑 ${topic.title}` })
+        ]));
+      }
+    }
+    refreshControls();
+  }
+
+  async function changeTopics(operation, message) {
+    if (busy || loading) return;
+    busy = true;
+    refreshControls();
+    try {
+      myTopics = await operation();
+      form.hidden = true;
+      refreshList();
+      status.textContent = message;
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      busy = false;
+      refreshControls();
+      if (form.hidden && main.isConnected) add.focus();
+    }
+  }
+
+  async function start(topic) {
+    if (busy) return;
     if (mode === "personal" && !getOpenAIApiKey()) {
       status.textContent = "请返回首页设置 API Key，或体验 Demo。";
       return;
@@ -282,44 +410,32 @@ function renderTopics() {
       beginPractice(null, freeScene, practiceMode);
       return;
     }
-    for (const control of choices) control.disabled = true;
-    if (resume) resume.disabled = true;
+    busy = true;
+    refreshControls();
     status.textContent = "正在准备场景…";
     try {
       const scene = practiceMode === "personal" ? await generateScene(topic) : getDemoScene(topic);
-      if (!list.isConnected || currentRoute() !== "/topics") return;
-      beginPractice(topic, scene, practiceMode);
+      if (main.isConnected && currentRoute() === "/topics") beginPractice(topic, scene, practiceMode);
     } catch (error) {
       status.textContent = error.message;
     } finally {
-      for (const control of choices) control.disabled = false;
-      if (resume) resume.disabled = false;
+      busy = false;
+      refreshControls();
     }
-  }, "topic-button"));
-  choices.forEach((choice, index) => {
-    const topic = topicOptions[index];
-    choice.append(
-      el("strong", { text: topic?.title || freeScene.title }),
-      el("span", { text: topic?.description || "你先开口，话题由你决定" })
-    );
-    list.append(choice);
-  });
+  }
+}
 
-  screen([
-    topbar("选择主话题", () => navigate("/")),
-    el("p", { className: "status-line", text: mode === "demo" ? "Demo · 本地预设对话" : "个人练习 · OpenAI 在线对话" }),
-    resume,
-    list,
-    status,
-    button("历史记录", () => navigate("/history"), "text-button"),
-    button("云同步", () => navigate("/cloud"), "text-button")
-  ]);
+function topicButton(title, description, start, className = "topic-button") {
+  const choice = button("", start, className);
+  choice.append(el("strong", { text: title }));
+  if (description) choice.append(el("span", { text: description }));
+  return choice;
 }
 
 function beginPractice(topic, scene, practiceMode) {
   session = {
     id: crypto.randomUUID(),
-    topic, scene, mode: practiceMode,
+    topic, scene: topic ? { ...scene, topicDescription: topic.description || "" } : scene, mode: practiceMode,
     messages: scene.opening ? [{ role: "assistant", text: scene.opening }] : [],
     recordings: [],
     draft: "", round: 0, startedAt: new Date().toISOString(),
@@ -363,7 +479,10 @@ function resumeCloudPractice(record, owner) {
     return;
   }
   mode = record.mode;
-  const topic = topics.find((choice) => choice.title === record.topic);
+  const topic = Object.hasOwn(record.scene, "topicDescription")
+    ? { title: record.topic, description: record.scene.topicDescription }
+    : topics.find((choice) => choice.title === record.topic)
+      || (record.topic === freeScene.title ? null : { title: record.topic, description: "" });
   session = {
     id: record.id, scene: record.scene, topic, mode, messages: [...record.messages], recordings: [],
     startedAt: record.createdAt, draft: "", round: record.messages.filter((message) => message.role === "user").length,

@@ -58,6 +58,35 @@
   font-weight: 400;
 }
 
+.free-topic { background: var(--surface-soft); }
+
+.topic-heading,
+.topic-form-actions,
+.topic-references {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.topic-heading { justify-content: space-between; }
+.topic-form-actions { justify-content: end; }
+.add-topic,
+.topic-form-actions .primary-button { width: auto; }
+
+.custom-topic {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.custom-topic .topic-button { border: 0; overflow-wrap: anywhere; }
+.custom-topic .topic-edit { padding-inline: 12px; }
+.topic-references .ghost-button { padding-inline: 11px; }
+
 .empty { margin: 0; color: var(--muted); }
 
 .practice { gap: 12px; }

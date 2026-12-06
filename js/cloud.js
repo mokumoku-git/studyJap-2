@@ -131,14 +131,14 @@ export function encodeCloudRecord(record, userId) {
     title: record.questionTitle || record.purpose || "日语练习",
     userRole: record.role || "练习者", aiRole: "对话伙伴", goal: ""
   };
-  const { title, userRole, aiRole, goal, opening, keywords, patterns, explanation } = scene;
+  const { title, userRole, aiRole, goal, opening, keywords, patterns, explanation, topicDescription } = scene;
   const messages = (record.messages || (record.original ? [{role: "user", text: record.original}] : []))
     .filter((message) => ["user", "assistant"].includes(message.role) && typeof message.text === "string")
     .map(({ role, text }) => ({ role, text }));
   return {
     id: String(record.id), user_id: userId,
     topic: record.topic || record.scenario || "任意话题",
-    scene: { title, userRole, aiRole, goal, opening, keywords, patterns, explanation },
+    scene: { title, userRole, aiRole, goal, opening, keywords, patterns, explanation, topicDescription },
     messages,
     analysis: record.summary || (record.corrected ? {
       overview: record.thinking || record.explanation || "旧版练习",
@@ -160,10 +160,10 @@ function decodeCloudRecord(row) {
   };
 }
 
-async function recordsFor(userId) {
+async function recordsFor(userId, table = "practice_sessions") {
   const sdk = await client();
   if (!user || user.id !== userId) throw new Error("请重新登录云同步账号。");
-  return sdk.from("practice_sessions");
+  return sdk.from(table);
 }
 
 export async function listCloudRecords(userId) {
@@ -216,4 +216,37 @@ export async function deleteCloudRecord(userId, id) {
   const table = await recordsFor(userId);
   const { error } = await table.delete().eq("user_id", userId).eq("id", id);
   if (error) throw new Error("无法删除云端记录，请重试。");
+}
+
+export async function listCloudTopics(userId) {
+  const topics = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const table = await recordsFor(userId, "custom_topics");
+    const { error, data } = await table.select("id,title,description,revision").eq("user_id", userId)
+      .order("created_at", { ascending: false }).order("id").range(offset, offset + pageSize - 1);
+    if (error) throw new Error("暂时无法读取云端话题。");
+    topics.push(...data);
+    if (data.length < pageSize) return topics;
+  }
+}
+
+export async function writeCloudTopic(userId, topic, existing) {
+  const table = await recordsFor(userId, "custom_topics");
+  const { id, title, description } = topic;
+  const query = existing
+    ? table.update({ title, description, revision: existing.revision + 1 })
+      .eq("user_id", userId).eq("id", id).eq("revision", existing.revision)
+    : table.insert({ user_id: userId, id, title, description });
+  const { error, data } = await query.select("id,title,description,revision").maybeSingle();
+  if (error) throw new Error("无法保存云端话题，请检查网络后重试。");
+  if (!data) throw new Error("话题已在其他设备修改或删除，请重新打开话题页。");
+  return data;
+}
+
+export async function deleteCloudTopic(userId, topic) {
+  const table = await recordsFor(userId, "custom_topics");
+  const { error, data } = await table.delete().eq("user_id", userId).eq("id", topic.id)
+    .eq("revision", topic.revision).select("id").maybeSingle();
+  if (error) throw new Error("无法删除云端话题，请检查网络后重试。");
+  if (!data) throw new Error("话题已在其他设备修改或删除，请重新打开话题页。");
 }
