@@ -66,6 +66,32 @@ export async function sendCloudLogin(email) {
   }
 }
 
+export async function signInCloudWithPassword(email, password) {
+  const sdk = await client();
+  const { data, error } = await sdk.auth.signInWithPassword({ email, password });
+  if (error) {
+    if (error.status === 429) throw new Error("登录尝试过多，请稍后重试。");
+    if (error.code === "email_not_confirmed") throw new Error("请先使用邮件里的链接验证邮箱。");
+    if (error.code === "invalid_credentials") {
+      throw new Error("邮箱或密码有误。尚未设置密码时，请先通过邮件链接登录。");
+    }
+    throw new Error("暂时无法登录，请检查网络后重试。");
+  }
+  user = data.user;
+}
+
+export async function setCloudPassword(password) {
+  const sdk = await client();
+  const { error } = await sdk.auth.updateUser({ password });
+  if (!error) return;
+  if (error.code === "weak_password") throw new Error("密码不满足安全要求，请换一个更强的密码。");
+  if (["reauthentication_needed", "session_not_found"].includes(error.code)) {
+    throw new Error("登录状态需要重新验证，请退出后用邮件链接登录再设置密码。");
+  }
+  if (error.code === "same_password") throw new Error("新密码与当前密码相同。");
+  throw new Error("暂时无法保存密码，请稍后重试。");
+}
+
 export async function signOutCloud() {
   const sdk = await client();
   const { error } = await sdk.auth.signOut({ scope: "local" });
