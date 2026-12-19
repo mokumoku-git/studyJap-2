@@ -1,5 +1,5 @@
 const CACHE_PREFIX = "studyjap-mvp-";
-const CACHE_NAME = CACHE_PREFIX + "v23";
+const CACHE_NAME = CACHE_PREFIX + "v25";
 const APP_SHELL = [
   "./",
   "./index.html",

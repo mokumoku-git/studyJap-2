@@ -24,6 +24,10 @@ let cloudLoginNotice = "";
 let cloudReady;
 let appleSpeechFallback = false;
 let speechAttemptCount = 0;
+let recordingAttemptCount = 0;
+const isAppleMobile = /iPhone|iPad|iPod/.test(navigator.userAgent)
+  || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const MAX_RECORDING_MS = 60_000;
 const speechEvents = [];
 
 function logSpeechEvent(attempt, event, detail = "") {
@@ -565,17 +569,20 @@ function renderPractice() {
     input.dispatchEvent(new Event("input"));
     if (isFree) endFromSpeech();
   } : null);
-  const fallbackVoice = button("用 OpenAI 录音转写", () => {
+  const preferRecordedVoice = isAppleMobile && practice.mode === "personal" && recorder.canRecord();
+  const fallbackVoice = button("录音并转写", () => {
     if (recorder.canStopVoiceRecording()) recorder.stopVoiceRecording();
     else recorder.startVoiceRecording(speech.status);
-  }, "ghost-button voice-button", { hidden: true });
+  }, `${preferRecordedVoice ? "primary-button" : "ghost-button"} voice-button`, { hidden: true });
+  const transcribePending = button("转写刚才的录音", () => recorder.transcribePendingVoice(), "ghost-button", { hidden: true });
   const fallbackNotice = el("p", {
     className: "status-line", hidden: true, role: "status"
   });
   const composer = el("form", { className: "composer stack", onSubmit: sendReply }, [
     input,
-    el("div", { className: "two-actions" }, [speech.button, send]),
-    fallbackVoice,
+    el("div", { className: "two-actions" }, [preferRecordedVoice ? fallbackVoice : speech.button, send]),
+    preferRecordedVoice ? speech.button : fallbackVoice,
+    transcribePending,
     fallbackNotice,
     speech.status
   ]);
@@ -592,15 +599,18 @@ function renderPractice() {
     composer.hidden = finished;
     const waiting = !!practice.pending || finished;
     const recording = recorder.isBusy();
-    const fallbackAvailable = appleSpeechFallback && practice.mode === "personal" && recorder.canRecord();
-    fallbackVoice.hidden = !fallbackAvailable;
-    fallbackNotice.hidden = !appleSpeechFallback;
-    const fallbackMessage = fallbackAvailable
-      ? "本次浏览器识别已中断，当前页面可用备用转写。停止录音后音频会发送给 OpenAI，并计入 API 用量。"
+    const recordedVoiceAvailable = preferRecordedVoice
+      || (appleSpeechFallback && practice.mode === "personal" && recorder.canRecord());
+    fallbackVoice.hidden = !recordedVoiceAvailable;
+    fallbackNotice.hidden = !(recordedVoiceAvailable || appleSpeechFallback);
+    const fallbackMessage = recordedVoiceAvailable
+      ? "说完请点「停止并转写」。音频会发送给 OpenAI，并计入 API 用量。"
       : "本次浏览器识别已中断。可使用键盘上的麦克风，或完全退出 Safari 或主屏幕应用后再试。";
     if (fallbackNotice.textContent !== fallbackMessage) fallbackNotice.textContent = fallbackMessage;
-    fallbackVoice.textContent = recorder.canStopVoiceRecording() ? "停止并转写" : "用 OpenAI 录音转写";
+    fallbackVoice.textContent = recorder.canStopVoiceRecording() ? "停止并转写" : "录音并转写";
     fallbackVoice.disabled = waiting || speech.listening() || (recording && !recorder.canStopVoiceRecording());
+    transcribePending.hidden = !recorder.hasPendingVoice();
+    transcribePending.disabled = waiting || speech.listening() || recording;
     input.disabled = waiting || speech.listening();
     speech.button.disabled = waiting || recording || speech.stopping();
     recorder.setBlocked(waiting || speech.listening());
@@ -787,14 +797,13 @@ async function prepareNext(next) {
 
 function createSpeechRecognitionControls(input, refresh, pausePlayback, onEndCommand) {
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-  const appleMobile = /iPhone|iPad|iPod/.test(navigator.userAgent)
-    || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-  const useSpokenCue = appleMobile && !!Recognition
+  const speechLabel = isAppleMobile ? "浏览器语音识别" : "语音输入";
+  const useSpokenCue = isAppleMobile && !!Recognition
     && !!window.speechSynthesis && typeof window.SpeechSynthesisUtterance === "function";
   const status = el("p", { className: "status-line", role: "status" });
   let session;
 
-  const control = button("语音输入", () => {
+  const control = button(speechLabel, () => {
     if (!Recognition) {
       status.textContent = "浏览器不支持网页语音识别，可使用键盘上的麦克风或文字输入。";
       return;
@@ -852,7 +861,7 @@ function createSpeechRecognitionControls(input, refresh, pausePlayback, onEndCom
       clearTimeout(timer);
       timer = setTimeout(() => {
         logSpeechEvent(attempt, "timeout", code);
-        if (appleMobile && code === "no-result") appleSpeechFallback = true;
+        if (isAppleMobile && code === "no-result") appleSpeechFallback = true;
         cancel(code, message);
         if (code === "final" && final && !problem) onEndCommand?.();
       }, delay);
@@ -867,7 +876,7 @@ function createSpeechRecognitionControls(input, refresh, pausePlayback, onEndCom
     function reset(message) {
       clearTimeout(timer);
       session = undefined;
-      control.textContent = "语音输入";
+      control.textContent = speechLabel;
       status.textContent = message;
       refresh();
     }
@@ -1051,6 +1060,7 @@ function createRecorderControls(recordings, refresh, onTranscript) {
   let audioUrl = "";
   let transcribing = false;
   let disposed = false;
+  let pendingVoice;
 
   const status = el("p", { className: "status-line", role: "status", text: "录音将在练习结束时保存到历史记录，供你回听。" });
   const audio = el("audio", { className: "audio-player", controls: true, hidden: true, preload: "none" });
@@ -1083,7 +1093,10 @@ function createRecorderControls(recordings, refresh, onTranscript) {
 
     active = recording;
     microphoneOwner = recording;
-    logSpeechEvent("MediaRecorder", "getUserMedia", voiceStatus ? "voice-fallback" : "manual");
+    pendingVoice = undefined;
+    const attempt = `MediaRecorder#${++recordingAttemptCount}`;
+    recording.attempt = attempt;
+    logSpeechEvent(attempt, "getUserMedia", voiceStatus ? "voice-transcription" : "manual");
     pauseSpeechPlayback();
     pausePlayback();
     showRecordingStatus(recording, "正在打开麦克风…");
@@ -1100,7 +1113,8 @@ function createRecorderControls(recordings, refresh, onTranscript) {
       }
       clearTimeout(recording.timer);
       recording.stream = stream;
-      if (!stream.getAudioTracks().some((track) => track.readyState === "live")) {
+      const audioTracks = stream.getAudioTracks();
+      if (!audioTracks.some((track) => track.readyState === "live")) {
         logAudioError("recorder.open", "no-live-track");
         finish(recording, "麦克风没有提供可用的音轨，请重试。");
         return;
@@ -1108,6 +1122,11 @@ function createRecorderControls(recordings, refresh, onTranscript) {
       const recorder = new window.MediaRecorder(stream);
       recording.recorder = recorder;
       const options = { signal: recording.listeners.signal };
+      function logTracks(phase) {
+        audioTracks.forEach((track, index) => {
+          logSpeechEvent(attempt, "track", `phase=${phase} track=${index + 1} state=${track.readyState} muted=${track.muted} enabled=${track.enabled}`);
+        });
+      }
 
       recorder.addEventListener("dataavailable", (event) => {
         if (active === recording && event.data.size > 0) recording.chunks.push(event.data);
@@ -1119,11 +1138,14 @@ function createRecorderControls(recordings, refresh, onTranscript) {
       }, options);
       recorder.addEventListener("stop", () => {
         if (active !== recording) return;
+        logTracks("stop");
         if (!recording.chunks.length) {
+          logSpeechEvent(attempt, "blob", "bytes=0");
           finish(recording, "没有录到声音，请重新录音。");
           return;
         }
         const blob = new Blob(recording.chunks, { type: recorder.mimeType || recording.chunks[0].type });
+        logSpeechEvent(attempt, "blob", `type=${blob.type || "unknown"} bytes=${blob.size}`);
         recordings.push(blob);
         const previousUrl = audioUrl;
         audioUrl = URL.createObjectURL(blob);
@@ -1131,17 +1153,32 @@ function createRecorderControls(recordings, refresh, onTranscript) {
         if (recording.sendOnStop) {
           finish(recording, "正在转写录音…");
           void transcribe(blob, recording);
+        } else if (recording.voiceStatus) {
+          pendingVoice = { blob, recording };
+          finish(recording, `${recording.stopReason || "录音已停止。"}可先回听，或点「转写刚才的录音」。`);
         } else {
-          finish(recording, "录音完成，可以回听或录下一句。");
+          finish(recording, `${recording.stopReason || "录音完成。"}可以回听或录下一句。`);
         }
       }, options);
-      for (const track of stream.getAudioTracks()) {
-        track.addEventListener("ended", () => stopRecording(recording), options);
-      }
+      audioTracks.forEach((track, index) => {
+        track.addEventListener("ended", () => {
+          logSpeechEvent(attempt, "track-ended", `track=${index + 1}`);
+          stopRecording(recording, "麦克风已断开。");
+        }, options);
+        for (const event of ["mute", "unmute"]) {
+          track.addEventListener(event, () => logSpeechEvent(attempt, `track-${event}`, `track=${index + 1}`), options);
+        }
+      });
 
       recorder.start();
       if (active !== recording) return;
-      logSpeechEvent("MediaRecorder", "start");
+      recording.maxTimer = setTimeout(() => {
+        if (active !== recording || recording.stopping) return;
+        logSpeechEvent(attempt, "auto-stop", "max-length");
+        stopRecording(recording, "已达到 60 秒录音上限。");
+      }, MAX_RECORDING_MS);
+      logSpeechEvent(attempt, "start");
+      logTracks("start");
       showRecordingStatus(recording, "正在录音，请自然说出你的日语表达。");
       refresh();
     } catch (error) {
@@ -1156,10 +1193,12 @@ function createRecorderControls(recordings, refresh, onTranscript) {
     }
   }
   const stopButton = button("停止录音", () => stopRecording(active));
-  function stopRecording(recording) {
+  function stopRecording(recording, reason) {
     if (!recording || active !== recording || recording.stopping) return;
     recording.stopping = true;
-    logSpeechEvent("MediaRecorder", "stop");
+    recording.stopReason = reason;
+    clearTimeout(recording.maxTimer);
+    logSpeechEvent(recording.attempt, "stop");
     showRecordingStatus(recording, "正在整理录音…");
     refresh();
     recording.timer = setTimeout(() => {
@@ -1185,12 +1224,13 @@ function createRecorderControls(recordings, refresh, onTranscript) {
 
   async function transcribe(blob, recording) {
     transcribing = true;
-    logSpeechEvent("MediaRecorder", "transcribe");
+    logSpeechEvent(recording?.attempt || "MediaRecorder", "transcribe");
     showRecordingStatus(recording, "正在转写录音…");
     refresh();
     try {
       const text = await transcribeRecording(blob);
       if (disposed) return;
+      if (pendingVoice?.blob === blob) pendingVoice = undefined;
       transcribing = false;
       onTranscript(text);
       showRecordingStatus(recording, "转写完成，可以在输入框编辑后发送。");
@@ -1212,6 +1252,7 @@ function createRecorderControls(recordings, refresh, onTranscript) {
 
   function releaseRecording(recording) {
     clearTimeout(recording.timer);
+    clearTimeout(recording.maxTimer);
     recording.listeners.abort();
     try {
       if (recording.recorder && recording.recorder.state !== "inactive") recording.recorder.stop();
@@ -1228,7 +1269,7 @@ function createRecorderControls(recordings, refresh, onTranscript) {
     if (active !== recording) return;
     active = undefined;
     releaseRecording(recording);
-    logSpeechEvent("MediaRecorder", "released");
+    logSpeechEvent(recording.attempt, "released");
     showRecordingStatus(recording, message);
     refresh();
   }
@@ -1246,6 +1287,11 @@ function createRecorderControls(recordings, refresh, onTranscript) {
     ]),
     isBusy: () => !!active || transcribing,
     canRecord,
+    hasPendingVoice: () => !!pendingVoice,
+    transcribePendingVoice() {
+      if (!pendingVoice || blocked || active || transcribing) return;
+      return transcribe(pendingVoice.blob, pendingVoice.recording);
+    },
     canStopVoiceRecording: () => !!active?.voiceStatus && active.recorder?.state === "recording" && !active.stopping,
     startVoiceRecording: startRecording,
     stopVoiceRecording() {
