@@ -131,14 +131,14 @@ export function encodeCloudRecord(record, userId) {
     title: record.questionTitle || record.purpose || "日语练习",
     userRole: record.role || "练习者", aiRole: "对话伙伴", goal: ""
   };
-  const { title, userRole, aiRole, goal, opening, keywords, patterns, explanation, topicDescription } = scene;
+  const { title, userRole, aiRole, goal, opening, keywords, patterns, explanation, topicDescription, difficulty, obstacles } = scene;
   const messages = (record.messages || (record.original ? [{role: "user", text: record.original}] : []))
     .filter((message) => ["user", "assistant"].includes(message.role) && typeof message.text === "string")
     .map(({ role, text }) => ({ role, text }));
   return {
     id: String(record.id), user_id: userId,
     topic: record.topic || record.scenario || "任意话题",
-    scene: { title, userRole, aiRole, goal, opening, keywords, patterns, explanation, topicDescription },
+    scene: { title, userRole, aiRole, goal, opening, keywords, patterns, explanation, topicDescription, difficulty, obstacles },
     messages,
     analysis: record.summary || (record.corrected ? {
       overview: record.thinking || record.explanation || "旧版练习",

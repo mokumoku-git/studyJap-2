@@ -331,6 +331,15 @@ async function renderTopics() {
     ? button(`继续练习 · ${session.scene.title}`, () => navigate("/practice"))
     : null;
   const free = topicButton(freeScene.title, "你先开口，想聊什么都可以", () => start(null), "topic-button free-topic");
+  const normal = el("input", { type: "radio", name: "scenario-difficulty", value: "normal", checked: true });
+  const challenge = el("input", { type: "radio", name: "scenario-difficulty", value: "challenge" });
+  const difficultyPicker = el("fieldset", { className: "scenario-modes" }, [
+    el("legend", { text: "情景练习模式" }),
+    el("div", { className: "two-actions" }, [
+      el("label", { className: "scenario-mode" }, [normal, "正常模式"]),
+      el("label", { className: "scenario-mode" }, [challenge, "应变模式"])
+    ])
+  ]);
   const list = el("div", { className: "topic-list", "aria-live": "polite" });
   const add = button("＋ 添加话题", () => openEditor(), "primary-button add-topic");
   const title = el("input", { className: "api-key-input", type: "text", maxlength: "40", required: true, placeholder: "例如：跟上司商量调班" });
@@ -368,7 +377,7 @@ async function renderTopics() {
       el("div", { className: "topic-heading" }, [
         el("h2", { className: "section-title", text: "我的话题" }), add
       ]),
-      form, list
+      form, difficultyPicker, list
     ]),
     el("section", { className: "stack" }, [
       el("h2", { className: "section-title", text: "参考话题" }),
@@ -398,7 +407,7 @@ async function renderTopics() {
   }
 
   function refreshControls() {
-    for (const control of [free, resume, ...list.querySelectorAll(".topic-button")].filter(Boolean)) {
+    for (const control of [free, resume, normal, challenge, ...list.querySelectorAll(".topic-button")].filter(Boolean)) {
       control.disabled = busy;
     }
     for (const control of [add, ...references, ...list.querySelectorAll(".topic-edit"), title, description, save, remove, cancel]) {
@@ -450,11 +459,14 @@ async function renderTopics() {
       beginPractice(null, freeScene, practiceMode);
       return;
     }
+    const difficulty = challenge.checked ? "challenge" : "normal";
     busy = true;
     refreshControls();
     status.textContent = "正在准备场景…";
     try {
-      const scene = practiceMode === "personal" ? await generateScene(topic) : getDemoScene(topic);
+      const scene = practiceMode === "personal"
+        ? await generateScene(topic, "", difficulty)
+        : getDemoScene(topic, "", difficulty);
       if (main.isConnected && currentRoute() === "/topics") beginPractice(topic, scene, practiceMode);
     } catch (error) {
       status.textContent = error.message;
@@ -669,7 +681,7 @@ function renderPractice() {
     try {
       const reply = practice.mode === "personal"
         ? await generateReply(scene, [...practice.messages, userMessage], isFree)
-        : getDemoReply(topic, practice.round);
+        : getDemoReply(topic, practice.round, scene.difficulty, text);
       const aiMessage = { role: "assistant", text: reply.reply };
       practice.readyToEnd = !isFree && reply.readyToEnd;
       practice.messages.push(userMessage, aiMessage);
@@ -715,7 +727,11 @@ function renderPractice() {
     card([
       progress,
       el("h2", { className: "prompt-title", text: scene.title }),
-      el("p", { className: "prompt-copy", text: isFree ? scene.goal : `${scene.userRole} → ${scene.aiRole} · ${scene.goal}` })
+      !isFree && el("p", {
+        className: "status-line",
+        text: `${scene.difficulty === "challenge" ? "应变模式" : "正常模式"} · ${scene.userRole} → ${scene.aiRole}`
+      }),
+      el("p", { className: "prompt-copy", text: isFree ? scene.goal : `你的目标是${scene.goal}` })
     ], "prompt"),
     !isFree && el("details", { className: "disclosure" }, [
       el("summary", { text: "关键词与句型提示" }),
@@ -761,7 +777,8 @@ async function finishPractice(practice, refresh) {
     syncPractice(practice);
     if (practice === session) {
       nextPractice = practice.topic
-        ? { recordId: record.id, mode: practice.mode, topic: practice.topic, previousTitle: practice.scene.title }
+        ? { recordId: record.id, mode: practice.mode, topic: practice.topic,
+            previousTitle: practice.scene.title, difficulty: practice.scene.difficulty || "normal" }
         : undefined;
       if (currentRoute() === "/practice") navigate(`/result/${record.id}`);
       if (nextPractice) prepareNext(nextPractice);
@@ -781,8 +798,8 @@ async function prepareNext(next) {
   next.refresh?.();
   try {
     next.scene = next.mode === "personal"
-      ? await generateScene(next.topic, next.previousTitle)
-      : getDemoScene(next.topic, next.previousTitle);
+      ? await generateScene(next.topic, next.previousTitle, next.difficulty)
+      : getDemoScene(next.topic, next.previousTitle, next.difficulty);
     if (next.scene.title === next.previousTitle) {
       next.scene = null;
       throw new Error("下一场景与本次相同，请重新生成。");
@@ -1442,7 +1459,13 @@ async function renderResult(id, fromCloud = false) {
   }
   main.append(
     card([
-      el("p", { className: "status-line", text: record.topic || record.scenario }),
+      el("p", {
+        className: "status-line",
+        text: [
+          record.topic || record.scenario,
+          record.scene?.difficulty && (record.scene.difficulty === "challenge" ? "应变模式" : "正常模式")
+        ].filter(Boolean).join(" · ")
+      }),
       el("h2", { className: "prompt-title", text: record.scene?.title || record.questionTitle || "日语练习" })
     ], "prompt"),
     ...(record.summary || fromCloud ? [

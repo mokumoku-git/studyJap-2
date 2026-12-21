@@ -80,14 +80,14 @@ function matchingDemoTopic(topic) {
     && (!topic.description || topic.description === example.description));
 }
 
-export function getDemoScene(topic, previousTitle) {
+export function getDemoScene(topic, previousTitle, difficulty = "normal") {
   const scenes = matchingDemoTopic(topic)?.scenes;
   if (!scenes) {
     const intro = `${topic.title} · 介绍情况`;
     return {
-      title: previousTitle === intro ? `${topic.title} · 确认细节` : intro,
+      title: previousTitle === intro ? `${topic.title} · 确认细节` : intro, difficulty,
       userRole: "练习者", aiRole: "对话伙伴",
-      goal: topic.description || "说明你想聊的内容，并确认对方是否理解。",
+      goal: topic.description || "说明你的来意，主动问一个问题，再确认下一步。",
       opening: previousTitle === intro ? "もう少し詳しく聞かせていただけますか。" : "こんにちは。今日はどんなことについてお話ししますか。",
       keywords: ["相談", "確認"], patterns: ["少しご相談してもよろしいですか。"]
     };
@@ -96,7 +96,7 @@ export function getDemoScene(topic, previousTitle) {
     ? (scenes.findIndex(([title]) => title === previousTitle) + 1) % scenes.length
     : Math.floor(Math.random() * scenes.length);
   const [title, userRole, aiRole, goal, opening, keywords, pattern, explanation] = scenes[sceneIndex];
-  return { title, userRole, aiRole, goal, opening, keywords, patterns: [pattern], explanation };
+  return { title, userRole, aiRole, goal, opening, keywords, patterns: [pattern], explanation, difficulty };
 }
 
 export const freeScene = {
@@ -112,12 +112,19 @@ export function isEndCommand(text) {
   return /^(?:終わり|終り|おわり)(?:です)?[。．.!！]*$/u.test(text.trim());
 }
 
-export function getDemoReply(topic, round) {
+export function getDemoReply(topic, round, difficulty, userText = "") {
   const prompts = matchingDemoTopic(topic)?.replies || [
     "そうなんですね。もう少し詳しく聞かせてください。",
     "そのとき、どう思いましたか。",
     "ほかに話したいことはありますか。"
   ];
+  if (topic && difficulty === "challenge" && round === 1) {
+    return { reply: "今すぐには確認できない点が一つあります。先に何を確認しておきたいですか。", readyToEnd: false };
+  }
+  const acknowledgment = userText.replace(/[\s、。.!！]/gu, "");
+  if (topic && /^(?:はい)?(?:分かりました|わかりました|承知しました|そうですか|ありがとうございます)?$/u.test(acknowledgment)) {
+    return { reply: "ありがとうございます。次に何を確認したいですか。ご自身の言葉で聞いてみてください。", readyToEnd: false };
+  }
   if (round === prompts.length) {
     return { reply: "お話しできてよかったです。ありがとうございました。", readyToEnd: !!topic };
   }

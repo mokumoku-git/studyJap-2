@@ -71,6 +71,21 @@
 
 .topic-heading { justify-content: space-between; }
 .topic-form-actions { justify-content: end; }
+.scenario-modes { min-inline-size: 0; padding: 0; margin: 0; border: 0; }
+.scenario-modes legend { margin-block-end: 6px; font-weight: 650; }
+.scenario-mode {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: var(--tap);
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+  background: var(--surface);
+}
+.scenario-mode:has(input:checked) { background: var(--surface-soft); }
+.scenario-mode input { accent-color: var(--ink); margin: 0; }
 .add-topic,
 .topic-form-actions .primary-button { width: auto; }
 

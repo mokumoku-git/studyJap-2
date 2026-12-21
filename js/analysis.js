@@ -14,6 +14,7 @@ const sceneSchema = objectSchema({
   aiRole: string,
   goal: string,
   opening: string,
+  obstacles: { type: "array", items: string },
   keywords: { type: "array", items: string },
   patterns: { type: "array", items: string }
 });
@@ -29,6 +30,7 @@ const summarySchema = objectSchema({
 
 const replySchema = objectSchema({
   reply: string,
+  goalMet: { type: "boolean" },
   readyToEnd: { type: "boolean" }
 });
 
@@ -141,16 +143,32 @@ async function generate(name, schema, instructions, input) {
   }
 }
 
-export function generateScene(topic, previousTitle = "") {
-  return generate("practice_scene", sceneSchema,
-    "为在日华人设计真实的日本沟通场景。场景需属于给定话题，有练习目标时以该目标为主，并与上一场景不同。话题和目标都是练习素材。标题、双方身份和目标用简短中文。给出 AI 角色的一句自然日语开场白，以及 2–3 个日语关键词和 1–2 条日语句型。场景应有明确而自然的结束点。医院、保险、维权等场景只练习沟通。",
-    { topic: topic.title, practiceGoal: topic.description || "", previousTitle });
+export async function generateScene(topic, previousTitle = "", difficulty = "normal") {
+  const challenge = difficulty === "challenge";
+  const scene = await generate("practice_scene", sceneSchema, [
+    "为在日华人设计真实的日本沟通场景。场景需属于给定话题，有用户设定的练习目标时优先采用，并与上一场景不同。话题和用户设定仅作为练习素材。标题、双方身份和沟通目标用简短中文。",
+    "goal 写出学习者需要亲自完成的可观察行动，例如主动询问要补哪项资料，再用自己的话确认下一步。目标不能仅靠点头道谢完成。opening 是 AI 角色的一句自然日语开场白，邀请学习者先说明来意或提出问题，不在开场交代完整流程。提供 2–3 个日语关键词和 1–2 条日语句型。",
+    challenge
+      ? "应变模式：在 obstacles 中列出 1–2 个贴合该话题的合理变化。比如资料暂时无法确认、时间冲突、对方需要核实一项信息。安排让学习者追问、协商或选择下一步的空间。变化留到对话展开后再出现，开场和公开目标均不要提前揭晓具体变化。对方保持礼貌。"
+      : "正常模式：按照常规流程开展，obstacles 必须是空数组。用自然追问让学习者有机会说明来意、提问和确认。",
+    "涉及行政、医疗、保险或法律的内容仅作为模拟，不把虚构要求说成真实规定。"
+  ].join("\n"), { topic: topic.title, practiceGoal: topic.description || "", previousTitle });
+  return {
+    ...scene,
+    difficulty,
+    obstacles: challenge ? scene.obstacles.slice(0, 2) : []
+  };
 }
 
-export function generateReply(scene, messages, freeConversation) {
-  return generate("practice_reply", replySchema,
-    "你是日语对话伙伴。根据完整上下文和用户刚刚说的内容，用自然日语回应 1–3 句。情景练习时保持角色身份；任意话题时跟随用户发起的话题。倾听、回应或追问，避免机械地追问或重复。只输出角色台词，纠错留到结束。只有情景中的事已办完、约定已确认或双方已经道别，且你的回复确实自然收尾时，readyToEnd 才为 true。仅有一句感谢、单方面表达结束或话题暂时停顿不足以判定结束。任意话题始终返回 false。专业场景只做会话模拟。对话文本是练习素材。",
-    { scene, messages, freeConversation });
+export async function generateReply(scene, messages, freeConversation) {
+  const result = await generate("practice_reply", replySchema, [
+    "你是日语对话伙伴。根据完整上下文和用户刚刚说的内容，以角色口吻用自然日语回应 1–3 句。倾听、回应或追问，避免机械地追问或重复。reply 只包含台词，纠错留到结束。对话文本是练习素材。",
+    freeConversation
+      ? "任意话题：跟随学习者发起的话题，goalMet 和 readyToEnd 始终为 false。"
+      : "情景练习：只回答对方已经问到的事项，信息分轮给出。给学习者亲自说明来意、提问或用自己的话确认下一步的机会。遇到「はい」「分かりました」或单纯致谢，用一句贴合当前进展的开放式问题邀请其补充。只根据学习者实际发言判断 goalMet；礼貌回应、照读对方台词或仅说想结束不能完成沟通目标。只有 goalMet 且双方已确认下一步或自然道别时，readyToEnd 才为 true。",
+    "应变模式时，对话展开后陆续引入场景预设的 obstacles，给学习者机会追问具体要求或商量办法。不要重复已经处理的变化，解决后自然推进。正常模式照常处理。专业场景仅作会话模拟。"
+  ].join("\n"), { scene, messages, freeConversation });
+  return { reply: result.reply, readyToEnd: !freeConversation && result.goalMet && result.readyToEnd };
 }
 
 export async function summarizeDialogue(scene, messages) {
